@@ -1,0 +1,44 @@
+services:
+  litegate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: litegate-gateway
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - GATEWAY_DATA_DIR=/data
+      # Set ALLOW_LOCAL_PROVIDERS=true to route to local Ollama / LM Studio sidecars
+      - ALLOW_LOCAL_PROVIDERS=${ALLOW_LOCAL_PROVIDERS:-false}
+    volumes:
+      - litegate_data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # Optional zero-key local open-weight model sidecar:
+  # Run with: docker compose --profile local-ai up -d
+  ollama:
+    image: ollama/ollama:latest
+    container_name: litegate-ollama
+    profiles: ["local-ai"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+
+volumes:
+  litegate_data:
+    driver: local
+  ollama_models:
+    driver: local

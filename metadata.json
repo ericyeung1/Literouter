@@ -1,0 +1,6 @@
+{
+  "name": "LiteGate — Free LLM API Gateway",
+  "description": "Self-hosted Docker API gateway replicating LiteLLM with multi-provider auto-routing, automatic fallbacks, per-key rate limiting, cost tracking, and a live monitoring web GUI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
