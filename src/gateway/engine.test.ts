@@ -381,11 +381,11 @@ test('validateProxyPort, validateDockerGuiPort, pickRandomUncommonPort, CORS, an
   assert.equal(dockerfile.includes('4000'), false);
 
   const compose = generateDockerComposeContent(19440, 19430);
-  assert.match(compose, /"19430:19430"/);
+  assert.match(compose, /"127\.0\.0\.1:19430:19430"/);
   assert.match(compose, /"19440:19440"/);
   assert.match(compose, /PORT=19430/);
   assert.match(compose, /PROXY_PORT=19440/);
-  assert.match(compose, /"18434:11434"/);
+  assert.match(compose, /"127\.0\.0\.1:18434:11434"/);
   assert.equal(compose.includes('"3000:3000"'), false);
   assert.equal(compose.includes('"4000:4000"'), false);
 });

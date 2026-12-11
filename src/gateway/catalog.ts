@@ -1107,6 +1107,96 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
     ],
   },
   {
+    id: 'grp-terminal-assistant',
+    alias: 'terminal-assistant',
+    description:
+      'Policy-backed Terminal assistant alias with streaming, tool calling, structured output, strict targets, and private no-cache handling.',
+    privacyClass: 'private-no-cache',
+    strictTargets: true,
+    maxContextTokens: 128_000,
+    maxOutputTokens: 4096,
+    capabilities: {
+      streaming: true,
+      tools: true,
+      structuredOutput: true,
+    },
+    targets: [
+      {
+        providerId: 'groq',
+        upstreamModel: 'llama-3.3-70b-versatile',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'mistral',
+        upstreamModel: 'mistral-small-latest',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'openrouter',
+        upstreamModel: 'meta-llama/llama-3.3-70b-instruct:free',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'gemini',
+        upstreamModel: 'gemini-4-hydrogen',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+    ],
+  },
+  {
+    id: 'grp-research-assistant',
+    alias: 'research-assistant',
+    description:
+      'Policy-backed StratLab research alias with long context, streaming, tool calling, structured output, strict targets, and private no-cache handling.',
+    privacyClass: 'private-no-cache',
+    strictTargets: true,
+    maxContextTokens: 200_000,
+    maxOutputTokens: 8192,
+    capabilities: {
+      streaming: true,
+      tools: true,
+      structuredOutput: true,
+    },
+    targets: [
+      {
+        providerId: 'openrouter',
+        upstreamModel: 'meta-llama/llama-3.3-70b-instruct:free',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'mistral',
+        upstreamModel: 'mistral-large-latest',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'groq',
+        upstreamModel: 'llama-3.3-70b-versatile',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'gemini',
+        upstreamModel: 'gemini-4-hydrogen',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+    ],
+  },
+  {
     id: 'grp-open-70b',
     alias: 'open-70b-fast',
     description:
@@ -1192,6 +1282,7 @@ export const DEFAULT_ROUTER_SETTINGS: RouterSettings = {
   proxyPort: 18440,
   dockerGuiPort: 18430,
   allowedCorsOrigins: ['http://localhost:18430'],
+  logRawPrompts: false,
 };
 
 export const DEMO_LOCAL_KEY = 'lgw_local_dev_000000000000000000000000';

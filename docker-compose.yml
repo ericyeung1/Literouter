@@ -3,39 +3,63 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: litegate-gateway
+    container_name: literoute-gateway
     restart: unless-stopped
     ports:
-      - "3000:3000"
+      # Admin Control Plane bound to loopback ONLY (never exposed publicly)
+      - "127.0.0.1:18430:18430"
+      # Dedicated Inference Proxy Port (serves /v1/* and /health/* only; admin routes return 404)
+      - "18440:18440"
     env_file:
       - .env
     environment:
       - NODE_ENV=production
-      - PORT=3000
+      - PORT=18430
+      - PROXY_PORT=18440
+      - PROXY_PORT_ENABLED=true
+      - DISABLE_INFERENCE_ON_ADMIN_PORT=true
+      - REQUIRE_ADMIN_AUTH=true
+      - DISABLE_DEMO_KEY=true
+      - LOCK_UPSTREAM_CATALOG=true
+      - TRUSTED_PROXIES=loopback
+      - MAX_REQUEST_BODY_BYTES=2097152
+      - SHUTDOWN_DRAIN_MS=10000
       - GATEWAY_DATA_DIR=/data
-      # Set ALLOW_LOCAL_PROVIDERS=true to route to local Ollama / LM Studio sidecars
       - ALLOW_LOCAL_PROVIDERS=${ALLOW_LOCAL_PROVIDERS:-false}
     volumes:
+      # Private persistent state volume (no database port exposed publicly)
       - litegate_data:/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    networks:
+      - literoute_internal
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18440/health/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
 
-  # Optional zero-key local open-weight model sidecar:
+  # Optional pinned local open-weight model sidecar (internal network only, no public port exposure)
   # Run with: docker compose --profile local-ai up -d
   ollama:
-    image: ollama/ollama:latest
-    container_name: litegate-ollama
+    image: ollama/ollama:0.6.2
+    container_name: literoute-ollama
     profiles: ["local-ai"]
     restart: unless-stopped
     ports:
-      - "11434:11434"
+      - "127.0.0.1:18434:11434"
     volumes:
       - ollama_models:/root/.ollama
+    networks:
+      - literoute_internal
+
+networks:
+  literoute_internal:
+    driver: bridge
 
 volumes:
   litegate_data:

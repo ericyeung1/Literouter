@@ -1,0 +1,291 @@
+openapi: 3.1.0
+info:
+  title: Literoute AI Gateway Inference API
+  version: 1.0.0
+  description: |
+    Published backend-to-gateway inference contract for Terminal and StratLab adapters.
+    - Admin routes (`/api/gateway/*`) are isolated on the private control-plane port and are NOT part of this surface.
+    - All client-supplied upstream URL/key overrides (`base_url`, `api_key`, etc.) are rejected (HTTP 400).
+    - Bounded retries live exclusively in the gateway; clients MUST NOT retry `POST /v1/chat/completions`.
+    - Client-supplied identity headers (`X-User-Id`, `X-Forwarded-User`, etc.) are discarded; authenticated app backends pass `X-App-User-Id`.
+servers:
+  - url: http://127.0.0.1:18440
+    description: Local / Docker dedicated inference listener (uncommon port)
+  - url: https://ais-dev-u7zvpw3alivmd5puuozi55-490463641214.us-west1.run.app
+    description: Staging preview endpoint
+
+security:
+  - BearerAppKey: []
+
+paths:
+  /health/live:
+    get:
+      summary: Liveness probe (no upstream calls)
+      security: []
+      responses:
+        '200':
+          description: Process is alive
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [live] }
+                  service: { type: string }
+                  uptimeSec: { type: integer }
+
+  /health/ready:
+    get:
+      summary: Readiness probe (checks store/config/drain state only; zero paid upstream calls)
+      security: []
+      responses:
+        '200':
+          description: Ready to accept inference traffic
+        '503':
+          description: Draining or store/config unavailable
+
+  /v1/models:
+    get:
+      summary: List approved aliases and capabilities scoped to the calling app key
+      responses:
+        '200':
+          description: Scoped alias catalog
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [object, data]
+                properties:
+                  object: { type: string, enum: [list] }
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/ModelAliasInfo'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+
+  /v1/chat/completions:
+    post:
+      summary: Execute chat completion (non-streaming JSON or real upstream SSE stream)
+      parameters:
+        - name: X-App-User-Id
+          in: header
+          required: false
+          description: Backend-authenticated end-user ID (alphanumeric/._@- up to 128 chars; no colons). Namespaced by gateway as `<appId>:<env>:<userId>`.
+          schema:
+            type: string
+            pattern: '^[a-zA-Z0-9._@-]{1,128}$'
+        - name: X-Request-Id
+          in: header
+          required: false
+          description: Optional correlation ID echoed back in response headers.
+          schema:
+            type: string
+        - name: Idempotency-Key
+          in: header
+          required: false
+          description: Optional idempotency key (non-streaming requests only).
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChatCompletionRequest'
+      responses:
+        '200':
+          description: Completion response (application/json when stream=false, text/event-stream when stream=true)
+          headers:
+            X-Request-Id:
+              schema: { type: string }
+            X-LiteGate-Request-Id:
+              schema: { type: string }
+            X-LiteGate-Provider:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChatCompletionResponse'
+            text/event-stream:
+              schema:
+                type: string
+                description: |
+                  OpenAI SSE frames (`data: <ChatCompletionChunk JSON>\n\n`) terminated by `data: [DONE]\n\n`.
+                  Mid-stream errors after the first delivered chunk emit `event: error\ndata: {"error":...}\n\n` and close without replaying or falling back.
+        '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '401':
+          $ref: '#/components/responses/ErrorResponse'
+        '402':
+          $ref: '#/components/responses/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/ErrorResponse'
+        '413':
+          $ref: '#/components/responses/ErrorResponse'
+        '429':
+          description: Quota or concurrency ceiling reached
+          headers:
+            Retry-After:
+              schema: { type: integer }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GatewayError'
+        '503':
+          $ref: '#/components/responses/ErrorResponse'
+
+components:
+  securitySchemes:
+    BearerAppKey:
+      type: http
+      scheme: bearer
+      description: Scoped non-admin app virtual key (`lgw_...`)
+
+  responses:
+    ErrorResponse:
+      description: Structured gateway error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/GatewayError'
+
+  schemas:
+    ModelAliasInfo:
+      type: object
+      required: [id, object, created, owned_by]
+      properties:
+        id:
+          type: string
+          examples: [terminal-assistant, research-assistant]
+        object: { type: string, enum: [model] }
+        created: { type: integer }
+        owned_by: { type: string }
+        privacy_class: { type: string, enum: [private-no-cache, standard] }
+        max_context_tokens: { type: integer }
+        max_output_tokens: { type: integer }
+        capabilities:
+          type: object
+          properties:
+            streaming: { type: boolean }
+            tools: { type: boolean }
+            structured_output: { type: boolean }
+
+    ChatMessage:
+      type: object
+      required: [role]
+      properties:
+        role: { type: string, enum: [system, user, assistant, tool] }
+        content: { type: [string, 'null'] }
+        name: { type: string }
+        tool_call_id: { type: string }
+        tool_calls:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolCall'
+
+    ToolDefinition:
+      type: object
+      required: [type, function]
+      properties:
+        type: { type: string, enum: [function] }
+        function:
+          type: object
+          required: [name]
+          properties:
+            name: { type: string }
+            description: { type: string }
+            parameters: { type: object }
+            strict: { type: boolean }
+
+    ToolCall:
+      type: object
+      required: [id, type, function]
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [function] }
+        function:
+          type: object
+          required: [name, arguments]
+          properties:
+            name: { type: string }
+            arguments: { type: string }
+
+    ChatCompletionRequest:
+      type: object
+      required: [model, messages]
+      additionalProperties: false
+      properties:
+        model:
+          type: string
+          description: Approved gateway alias (raw provider/model IDs are rejected with 403)
+          examples: [terminal-assistant, research-assistant]
+        messages:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ChatMessage'
+        max_tokens:
+          type: integer
+          minimum: 1
+        temperature:
+          type: number
+          minimum: 0
+          maximum: 2
+        stream:
+          type: boolean
+          default: false
+        tools:
+          type: array
+          items:
+            $ref: '#/components/schemas/ToolDefinition'
+        tool_choice:
+          oneOf:
+            - type: string
+              enum: [none, auto, required]
+            - type: object
+        response_format:
+          type: object
+          properties:
+            type: { type: string, enum: [text, json_object, json_schema] }
+            json_schema: { type: object }
+
+    ChatCompletionResponse:
+      type: object
+      required: [id, object, created, model, choices]
+      properties:
+        id: { type: string }
+        object: { type: string, enum: [chat.completion] }
+        created: { type: integer }
+        model: { type: string }
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              message:
+                $ref: '#/components/schemas/ChatMessage'
+              finish_reason: { type: [string, 'null'] }
+        usage:
+          type: object
+          properties:
+            prompt_tokens: { type: integer }
+            completion_tokens: { type: integer }
+            total_tokens: { type: integer }
+        x_litegate:
+          type: object
+
+    GatewayError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type]
+          properties:
+            message: { type: string }
+            type: { type: string }
+            code: { type: string }
+        x_litegate:
+          type: object

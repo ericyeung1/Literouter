@@ -77,12 +77,26 @@ export interface ProviderConfig {
 export interface ModelGroupTarget {
   providerId: string;
   upstreamModel: string;
+  supportsTools?: boolean;
+  supportsStructuredOutput?: boolean;
+  supportsStreaming?: boolean;
+}
+
+export interface AliasCapabilities {
+  streaming: boolean;
+  tools: boolean;
+  structuredOutput: boolean;
 }
 
 export interface ModelAliasGroup {
   id: string;
   alias: string;
   description: string;
+  privacyClass?: 'private-no-cache' | 'standard';
+  strictTargets?: boolean;
+  maxContextTokens?: number;
+  maxOutputTokens?: number;
+  capabilities?: AliasCapabilities;
   targets: ModelGroupTarget[];
 }
 
@@ -113,6 +127,8 @@ export interface RouterSettings {
   proxyPort: number;
   dockerGuiPort: number;
   allowedCorsOrigins: string[];
+  /** Privacy control: raw prompt/response bodies are NOT logged at rest by default */
+  logRawPrompts?: boolean;
 }
 
 export interface RateWindowSample {
@@ -124,6 +140,9 @@ export interface VirtualKeyRecord {
   id: string;
   name: string;
   team: string;
+  appId?: string;
+  environment?: 'staging' | 'production' | 'local';
+  role?: 'inference';
   keyPrefix: string;
   /** SHA-256 hash stored on server; omitted from client responses */
   keyHash?: string;
@@ -132,6 +151,12 @@ export interface VirtualKeyRecord {
   active: boolean;
   rpmLimit: number;
   tpmLimit: number;
+  maxOutputTokens?: number;
+  maxConcurrentRequests?: number;
+  perUserRpmLimit?: number;
+  expiresAt?: number | null;
+  rotatedFromKeyId?: string | null;
+  allowUserAttribution?: boolean;
   dailyBudgetUsd: number;
   monthlyBudgetUsd: number;
   hardBudgetCap: boolean;
@@ -167,6 +192,8 @@ export interface RequestLogEntry {
   timestamp: number;
   virtualKeyId: string;
   virtualKeyName: string;
+  appId?: string;
+  attributedUser?: string;
   requestedAlias: string;
   routedProviderId: string | null;
   routedProviderName: string;
@@ -177,9 +204,11 @@ export interface RequestLogEntry {
     | 'cache-hit'
     | 'rate-limited'
     | 'budget-exceeded'
+    | 'cancelled'
     | 'failed';
   httpStatus: number;
   latencyMs: number;
+  ttftMs?: number;
   promptTokens: number;
   completionTokens: number;
   tokensSavedByCompression?: number;
@@ -195,6 +224,8 @@ export interface RequestLogEntry {
   responsePreview?: string;
   detectedIntent?: PromptIntent;
   routingReason?: string;
+  cancelled?: boolean;
+  residualBillingPossible?: boolean;
   hops: FallbackHopTrace[];
   errorMessage?: string;
 }

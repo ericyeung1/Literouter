@@ -369,6 +369,9 @@ export interface SmartRouteContext {
   estimatedInputTokens?: number;
   maxTokens?: number;
   credentialReadyIds?: Set<string>;
+  requiresTools?: boolean;
+  requiresStructuredOutput?: boolean;
+  requiresStreaming?: boolean;
 }
 
 /**
@@ -542,6 +545,7 @@ export function selectCandidateChain(
   resolvedAlias: string;
   detectedIntent: PromptIntent;
   routingReason?: string;
+  unsupportedCapabilityReason?: string;
 } {
   const providerMap = new Map(providers.map((p) => [p.id, p]));
   const group = modelGroups.find(
@@ -551,6 +555,9 @@ export function selectCandidateChain(
   const estimatedInputTokens = smartContext?.estimatedInputTokens ?? 0;
   const requiredTokens = estimatedInputTokens + Math.min(8_192, smartContext?.maxTokens ?? 0);
   const detectedIntent = classifyPromptIntent(smartContext?.messages, estimatedInputTokens);
+  const requiresTools = smartContext?.requiresTools === true;
+  const requiresStructuredOutput = smartContext?.requiresStructuredOutput === true;
+  const requiresStreaming = smartContext?.requiresStreaming === true;
 
   let rawTargets: ModelGroupTarget[] = [];
   let resolvedAlias = requestedModel.trim();
@@ -582,8 +589,13 @@ export function selectCandidateChain(
     }
   }
 
-  // Auto-escalate large context prompts by appending healthy high-context providers not yet in the alias
+  // Never auto-escalate strict/private policy aliases onto unapproved external pools
+  const isStrictPolicyGroup = Boolean(
+    group?.strictTargets || group?.privacyClass === 'private-no-cache',
+  );
+
   const shouldAutoEscalate =
+    !isStrictPolicyGroup &&
     router.autoEscalateLargeContext !== false &&
     (requiredTokens >= 24_000 || resolvedAlias === 'auto-smart' || resolvedAlias === 'long-context-free');
 
@@ -607,6 +619,7 @@ export function selectCandidateChain(
 
   const eligible: RoutedCandidate[] = [];
   const skipped: RoutedCandidate[] = [];
+  let skippedForCapabilityCount = 0;
 
   for (const target of rawTargets) {
     const provider = providerMap.get(target.providerId);
@@ -628,6 +641,28 @@ export function selectCandidateChain(
       continue;
     }
 
+    // Hard capability guard: fallbacks MUST NOT silently drop tool calling, structured output, or streaming
+    const targetSupportsTools = target.supportsTools ?? group?.capabilities?.tools ?? false;
+    const targetSupportsStructured =
+      target.supportsStructuredOutput ?? group?.capabilities?.structuredOutput ?? false;
+    const targetSupportsStreaming = target.supportsStreaming ?? group?.capabilities?.streaming ?? true;
+
+    if (requiresTools && !targetSupportsTools) {
+      skippedForCapabilityCount += 1;
+      skipped.push({ target, provider, skippedReason: 'Lacks required tool calling support' });
+      continue;
+    }
+    if (requiresStructuredOutput && !targetSupportsStructured) {
+      skippedForCapabilityCount += 1;
+      skipped.push({ target, provider, skippedReason: 'Lacks required structured output support' });
+      continue;
+    }
+    if (requiresStreaming && !targetSupportsStreaming) {
+      skippedForCapabilityCount += 1;
+      skipped.push({ target, provider, skippedReason: 'Lacks required streaming support' });
+      continue;
+    }
+
     // Hard context-window fit guard when large context is detected
     const providerCtxTokens = parseContextWindowTokens(provider.contextWindow);
     if (requiredTokens > 0 && requiredTokens > providerCtxTokens) {
@@ -640,6 +675,15 @@ export function selectCandidateChain(
     }
 
     eligible.push({ target, provider });
+  }
+
+  let unsupportedCapabilityReason: string | undefined;
+  if (eligible.length === 0 && skippedForCapabilityCount > 0) {
+    const missing: string[] = [];
+    if (requiresTools) missing.push('tools');
+    if (requiresStructuredOutput) missing.push('structured_output');
+    if (requiresStreaming) missing.push('streaming');
+    unsupportedCapabilityReason = `No eligible provider for alias '${resolvedAlias}' supports required capability: ${missing.join(', ')}.`;
   }
 
   let routingReason: string | undefined;
@@ -697,7 +741,14 @@ export function selectCandidateChain(
     });
   }
 
-  return { eligible, skipped, resolvedAlias, detectedIntent, routingReason };
+  return {
+    eligible,
+    skipped,
+    resolvedAlias,
+    detectedIntent,
+    routingReason,
+    unsupportedCapabilityReason,
+  };
 }
 
 export interface RateLimitCheckResult {
@@ -903,8 +954,8 @@ export function generateDockerfileContent(
   const safeProxyPort = validateProxyPort(proxyPort, safeGuiPort).valid
     ? proxyPort
     : DEFAULT_PROXY_PORT;
-  return `# LiteGate — Self-Hosted Free LLM API Gateway (LiteLLM + OmniRoute Replica)
-FROM node:22-alpine AS builder
+  return `# LiteGate / Literoute — Pinned Self-Hosted AI Gateway Image
+FROM node:22.14.0-alpine3.21 AS builder
 
 WORKDIR /app
 COPY package*.json ./
@@ -912,7 +963,7 @@ RUN npm ci
 COPY . .
 RUN npm run build
 
-FROM node:22-alpine AS runner
+FROM node:22.14.0-alpine3.21 AS runner
 WORKDIR /app
 
 ENV NODE_ENV=production
@@ -920,23 +971,31 @@ ENV NODE_ENV=production
 ENV PORT=${safeGuiPort}
 ENV PROXY_PORT=${safeProxyPort}
 ENV PROXY_PORT_ENABLED=true
+ENV DISABLE_INFERENCE_ON_ADMIN_PORT=true
+ENV REQUIRE_ADMIN_AUTH=true
+ENV DISABLE_DEMO_KEY=true
+ENV LOCK_UPSTREAM_CATALOG=true
+ENV TRUSTED_PROXIES=loopback
+ENV MAX_REQUEST_BODY_BYTES=2097152
+ENV SHUTDOWN_DRAIN_MS=10000
 ENV GATEWAY_DATA_DIR=/data
 
 COPY --from=builder /app/package*.json ./
-RUN npm ci --omit=dev && npm install -g tsx
+RUN npm ci --omit=dev && npm install -g tsx@4.21.0
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./server.ts
 COPY --from=builder /app/src/gateway ./src/gateway
+COPY --from=builder /app/scripts ./scripts
 
-RUN mkdir -p /data && chown -R node:node /data /app
+RUN mkdir -p /data && chmod 700 /data && chown -R node:node /data /app
 USER node
 
-# ${safeGuiPort}: Web Control Plane GUI  |  ${safeProxyPort}: Dedicated External API Proxy Port (proxy-only)
+# ${safeGuiPort}: Admin Control Plane (private/loopback)  |  ${safeProxyPort}: Dedicated Inference Proxy (proxy-only)
 EXPOSE ${safeGuiPort} ${safeProxyPort}
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \\
-  CMD wget -qO- http://127.0.0.1:${safeProxyPort}/health || exit 1
+  CMD wget -qO- http://127.0.0.1:${safeProxyPort}/health/ready || exit 1
 
 CMD ["tsx", "server.ts"]
 `;
@@ -956,11 +1015,11 @@ export function generateDockerComposeContent(
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: litegate-gateway
+    container_name: literoute-gateway
     restart: unless-stopped
     ports:
-      # Control Plane Web GUI (uncommon port, no login)
-      - "${safeGuiPort}:${safeGuiPort}"
+      # Control Plane Admin GUI bound to loopback only
+      - "127.0.0.1:${safeGuiPort}:${safeGuiPort}"
       # Dedicated External Platform API Port (OpenAI /v1/chat/completions + Anthropic /v1/messages only)
       - "${safeProxyPort}:${safeProxyPort}"
     env_file:
@@ -970,31 +1029,49 @@ export function generateDockerComposeContent(
       - PORT=${safeGuiPort}
       - PROXY_PORT=${safeProxyPort}
       - PROXY_PORT_ENABLED=true
+      - DISABLE_INFERENCE_ON_ADMIN_PORT=true
+      - REQUIRE_ADMIN_AUTH=true
+      - DISABLE_DEMO_KEY=true
+      - LOCK_UPSTREAM_CATALOG=true
+      - TRUSTED_PROXIES=loopback
+      - MAX_REQUEST_BODY_BYTES=2097152
+      - SHUTDOWN_DRAIN_MS=10000
       - GATEWAY_DATA_DIR=/data
-      # Set ALLOW_LOCAL_PROVIDERS=true to route to local Ollama / LM Studio sidecars
       - ALLOW_LOCAL_PROVIDERS=\${ALLOW_LOCAL_PROVIDERS:-false}
     volumes:
       - litegate_data:/data
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+    networks:
+      - literoute_internal
+    stop_grace_period: 15s
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:${safeProxyPort}/health"]
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:${safeProxyPort}/health/ready"]
       interval: 30s
       timeout: 5s
       retries: 3
 
-  # Optional zero-key local open-weight model sidecar:
+  # Optional pinned zero-key local open-weight model sidecar:
   # Run with: docker compose --profile local-ai up -d
   ollama:
-    image: ollama/ollama:latest
-    container_name: litegate-ollama
+    image: ollama/ollama:0.6.2
+    container_name: literoute-ollama
     profiles: ["local-ai"]
     restart: unless-stopped
     ports:
-      # Mapped to uncommon host port ${ollamaHostPort} to avoid host port clashes
-      - "${ollamaHostPort}:11434"
+      # Bound to loopback on uncommon host port ${ollamaHostPort}
+      - "127.0.0.1:${ollamaHostPort}:11434"
     volumes:
       - ollama_models:/root/.ollama
+    networks:
+      - literoute_internal
+
+networks:
+  literoute_internal:
+    driver: bridge
 
 volumes:
   litegate_data:
