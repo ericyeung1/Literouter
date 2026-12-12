@@ -187,8 +187,18 @@ export interface CapturedMessage {
   content: string;
 }
 
+export type CostStatus = 'provider-confirmed' | 'estimated' | 'missing-usage';
+
+export type UsageSource = 'provider-reported' | 'estimated';
+
 export interface RequestLogEntry {
   id: string;
+  /** Caller-supplied correlation ID (X-Request-Id), if provided */
+  appRequestId?: string;
+  /** Gateway-generated unique request correlation ID */
+  gatewayRequestId?: string;
+  /** Upstream provider request ID returned in provider headers/body */
+  upstreamRequestId?: string;
   timestamp: number;
   virtualKeyId: string;
   virtualKeyName: string;
@@ -214,6 +224,9 @@ export interface RequestLogEntry {
   tokensSavedByCompression?: number;
   tokensPerSecond?: number;
   costUsd: number;
+  costStatus?: CostStatus;
+  usageSource?: UsageSource;
+  pricingVersion?: string;
   savedUsd: number;
   fallbackCount: number;
   mode: 'live' | 'dry-run';
@@ -228,6 +241,34 @@ export interface RequestLogEntry {
   residualBillingPossible?: boolean;
   hops: FallbackHopTrace[];
   errorMessage?: string;
+}
+
+export type GatewayAlertCode =
+  | 'error_rate_high'
+  | 'budget_near_limit'
+  | 'budget_exceeded'
+  | 'key_misuse'
+  | 'quota_exhaustion'
+  | 'upstream_degradation'
+  | 'storage_failure';
+
+export interface GatewayAlert {
+  code: GatewayAlertCode;
+  severity: 'warning' | 'critical';
+  message: string;
+  timestamp: number;
+  subject?: string;
+  value?: number;
+  threshold?: number;
+}
+
+export interface AuditEvent {
+  id: string;
+  timestamp: number;
+  actor: string;
+  action: string;
+  targetId?: string;
+  detail: string;
 }
 
 export interface ActiveConnection {

@@ -1271,7 +1271,7 @@ export const DEFAULT_ROUTER_SETTINGS: RouterSettings = {
   fallbackOnAuthError: true,
   enableCostTracking: true,
   enableRateLimiting: true,
-  enableSemanticCache: true,
+  enableSemanticCache: false,
   cacheTtlSec: 300,
   maxCacheEntries: 250,
   enableIdempotency: true,

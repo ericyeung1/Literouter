@@ -40,6 +40,15 @@ import {
   type GatewayChatMessage,
 } from './engine.ts';
 import { resolveBackendUserAttribution } from './attribution.ts';
+import {
+  classifyRequestCost,
+  computeObservabilityMetrics,
+  DEFAULT_ALERT_THRESHOLDS,
+  evaluateGatewayAlerts,
+  PRICING_VERSION,
+  type SecurityEvent,
+  type SecurityEventType,
+} from './observability.ts';
 import { QuotaReservationManager } from './quota.ts';
 import {
   detectForbiddenRequestOverrides,
@@ -56,6 +65,7 @@ import {
 import { ProviderSecretVault } from './vault.ts';
 import type {
   ActiveConnection,
+  AuditEvent,
   FallbackHopTrace,
   GatewayOverviewResponse,
   GatewayState,
@@ -107,6 +117,8 @@ export interface TestProviderRegistration {
   supportsTools?: boolean;
   supportsStructuredOutput?: boolean;
   supportsStreaming?: boolean;
+  inputCostPer1M?: number;
+  outputCostPer1M?: number;
 }
 
 export interface GatewayServerHandle {
@@ -181,6 +193,8 @@ export async function createGatewayServer(
   const idempotencyCache = new Map<string, { status: number; body: unknown; expiresAt: number }>();
   const activeConnections = new Map<string, ActiveConnection>();
   const sseClients = new Set<Response>();
+  const securityEvents: SecurityEvent[] = [];
+  const auditEvents: AuditEvent[] = [];
   let weightedCounter = 0;
   let isDraining = false;
   let actualMainPort = configuredPort;
@@ -193,10 +207,13 @@ export async function createGatewayServer(
     return process.env[envVarName]?.trim() || '';
   }
 
-  function collectKnownSecrets(): string[] {
+  function collectKnownSecrets(extraSecrets: string[] = []): string[] {
     const out = new Set<string>();
     if (adminToken) out.add(adminToken);
     if (options.vaultKey) out.add(options.vaultKey);
+    for (const s of extraSecrets) {
+      if (s && s.trim().length >= 6) out.add(s.trim());
+    }
     for (const v of Object.values(injectedSecrets)) {
       if (v && v.length >= 6) out.add(v);
     }
@@ -216,8 +233,50 @@ export async function createGatewayServer(
     return Array.from(out);
   }
 
-  function scrubText(text: string): string {
-    return redactSecrets(text, collectKnownSecrets());
+  function scrubText(text: string, extraSecrets: string[] = []): string {
+    return redactSecrets(text, collectKnownSecrets(extraSecrets));
+  }
+
+  function recordSecurityEvent(params: {
+    type: SecurityEventType;
+    detail: string;
+    keyId?: string;
+    appId?: string;
+    requestId?: string;
+    extraSecrets?: string[];
+  }): void {
+    securityEvents.unshift({
+      id: `sec_${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: Date.now(),
+      type: params.type,
+      ...(params.keyId ? { keyId: params.keyId } : {}),
+      ...(params.appId ? { appId: params.appId } : {}),
+      ...(params.requestId ? { requestId: params.requestId } : {}),
+      detail: scrubText(params.detail, params.extraSecrets),
+    });
+    if (securityEvents.length > 500) {
+      securityEvents.length = 500;
+    }
+  }
+
+  function recordAuditEvent(params: {
+    actor?: string;
+    action: string;
+    targetId?: string;
+    detail: string;
+    extraSecrets?: string[];
+  }): void {
+    auditEvents.unshift({
+      id: `aud_${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: Date.now(),
+      actor: params.actor || (requireAdminAuth ? 'admin-token' : 'local-admin'),
+      action: params.action,
+      ...(params.targetId ? { targetId: params.targetId } : {}),
+      detail: scrubText(params.detail, params.extraSecrets),
+    });
+    if (auditEvents.length > 200) {
+      auditEvents.length = 200;
+    }
   }
 
   function ensureDataDir(): void {
@@ -237,7 +296,12 @@ export async function createGatewayServer(
       fs.writeFileSync(tmpYaml, yaml, { encoding: 'utf-8', mode: 0o600 });
       fs.renameSync(tmpYaml, yamlPath);
     } catch (err) {
-      console.error('Failed to persist gateway state:', err);
+      const safeErr = scrubText(err instanceof Error ? err.message : String(err));
+      recordSecurityEvent({
+        type: 'storage_failure',
+        detail: `Failed to persist gateway state: ${safeErr}`,
+      });
+      console.error('Failed to persist gateway state:', safeErr);
     }
   }
 
@@ -857,12 +921,39 @@ export async function createGatewayServer(
     };
   }
 
+  function extractUpstreamRequestId(headers: Headers, bodyId?: unknown): string | undefined {
+    const candidate =
+      headers.get('x-request-id') ||
+      headers.get('openai-request-id') ||
+      headers.get('x-amzn-requestid') ||
+      headers.get('cf-ray') ||
+      (typeof bodyId === 'string' ? bodyId : '');
+    const trimmed = candidate.trim();
+    return trimmed ? trimmed.slice(0, 128) : undefined;
+  }
+
+  function parseProviderReportedCost(headers: Headers, usageObj?: { cost?: unknown; total_cost?: unknown }): number | undefined {
+    const headerCost = headers.get('x-provider-cost-usd') || headers.get('x-usage-cost-usd');
+    if (headerCost !== null && headerCost.trim() !== '') {
+      const parsed = Number(headerCost.trim());
+      if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+    }
+    const bodyCost = usageObj?.cost ?? usageObj?.total_cost;
+    if (typeof bodyCost === 'number' && Number.isFinite(bodyCost) && bodyCost >= 0) {
+      return bodyCost;
+    }
+    return undefined;
+  }
+
   interface OpenAICallResult {
     content: string | null;
     toolCalls?: unknown[];
     finishReason: string | null;
     promptTokens: number;
     completionTokens: number;
+    usageReportedByProvider: boolean;
+    providerReportedCostUsd?: number;
+    upstreamRequestId?: string;
   }
 
   async function callSingleOpenAIEndpoint(params: {
@@ -871,6 +962,7 @@ export async function createGatewayServer(
     messages: unknown[];
     timeoutMs: number;
     apiKey?: string;
+    gatewayRequestId?: string;
     maxTokens?: number;
     temperature?: number;
     tools?: unknown[];
@@ -884,6 +976,7 @@ export async function createGatewayServer(
       messages,
       timeoutMs,
       apiKey,
+      gatewayRequestId,
       maxTokens,
       temperature,
       tools,
@@ -894,6 +987,9 @@ export async function createGatewayServer(
 
     const endpoint = resolveOpenAIEndpointUrl(provider);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (gatewayRequestId) {
+      headers['X-Request-Id'] = gatewayRequestId;
+    }
     if (apiKey) {
       headers.Authorization = `Bearer ${apiKey}`;
     } else if (!provider.requiresApiKey) {
@@ -920,19 +1016,23 @@ export async function createGatewayServer(
 
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
-        const safeErr = scrubText(errText.slice(0, 180));
+        const safeErr = scrubText(errText.slice(0, 180), apiKey ? [apiKey] : []);
         throw Object.assign(
           new Error(`HTTP ${upstreamRes.status} from ${provider.name}${safeErr ? `: ${safeErr}` : ''}`),
-          { statusCode: upstreamRes.status },
+          {
+            statusCode: upstreamRes.status,
+            upstreamRequestId: extractUpstreamRequestId(upstreamRes.headers),
+          },
         );
       }
 
       const data = (await upstreamRes.json()) as {
+        id?: string;
         choices?: Array<{
           message?: { content?: string | null; tool_calls?: unknown[] };
           finish_reason?: string | null;
         }>;
-        usage?: { prompt_tokens?: number; completion_tokens?: number };
+        usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number; total_cost?: number };
       };
       const firstChoice = data.choices?.[0];
       const content = firstChoice?.message?.content ?? null;
@@ -941,14 +1041,28 @@ export async function createGatewayServer(
         : undefined;
       const finishReason =
         firstChoice?.finish_reason ?? (toolCalls && toolCalls.length > 0 ? 'tool_calls' : 'stop');
+      const usageReportedByProvider =
+        typeof data.usage?.prompt_tokens === 'number' ||
+        typeof data.usage?.completion_tokens === 'number';
       const promptTokens =
         data.usage?.prompt_tokens ??
         Math.max(12, Math.ceil(JSON.stringify(messages).length / 4));
       const completionTokens =
         data.usage?.completion_tokens ??
         Math.max(8, Math.ceil(((content || '') + JSON.stringify(toolCalls || '')).length / 4));
+      const providerReportedCostUsd = parseProviderReportedCost(upstreamRes.headers, data.usage);
+      const upstreamRequestId = extractUpstreamRequestId(upstreamRes.headers, data.id);
 
-      return { content, toolCalls, finishReason, promptTokens, completionTokens };
+      return {
+        content,
+        toolCalls,
+        finishReason,
+        promptTokens,
+        completionTokens,
+        usageReportedByProvider,
+        providerReportedCostUsd,
+        upstreamRequestId,
+      };
     } catch (err: unknown) {
       if (clientSignal?.aborted) {
         throw Object.assign(new Error('Request cancelled by client'), {
@@ -962,9 +1076,13 @@ export async function createGatewayServer(
         });
       }
       if (err instanceof Error) {
-        const scrubbed = Object.assign(new Error(scrubText(err.message)), {
-          statusCode: (err as { statusCode?: number }).statusCode,
-        });
+        const scrubbed = Object.assign(
+          new Error(scrubText(err.message, apiKey ? [apiKey] : [])),
+          {
+            statusCode: (err as { statusCode?: number }).statusCode,
+            upstreamRequestId: (err as { upstreamRequestId?: string }).upstreamRequestId,
+          },
+        );
         throw scrubbed;
       }
       throw err;
@@ -977,6 +1095,9 @@ export async function createGatewayServer(
     content: string;
     promptTokens: number;
     completionTokens: number;
+    usageReportedByProvider: boolean;
+    providerReportedCostUsd?: number;
+    upstreamRequestId?: string;
     ttftMs?: number;
     firstChunkEmitted: boolean;
     keySource: string;
@@ -985,6 +1106,7 @@ export async function createGatewayServer(
   async function streamSingleOpenAIEndpoint(params: {
     res: Response;
     requestId: string;
+    gatewayRequestId: string;
     provider: ProviderConfig;
     upstreamModel: string;
     messages: unknown[];
@@ -1001,6 +1123,7 @@ export async function createGatewayServer(
     const {
       res,
       requestId,
+      gatewayRequestId,
       provider,
       upstreamModel,
       messages,
@@ -1019,6 +1142,7 @@ export async function createGatewayServer(
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
+      'X-Request-Id': gatewayRequestId,
     };
     if (apiKey) {
       headers.Authorization = `Bearer ${apiKey}`;
@@ -1032,6 +1156,9 @@ export async function createGatewayServer(
     let assembledContent = '';
     let promptTokens = Math.max(12, Math.ceil(JSON.stringify(messages).length / 4));
     let completionTokens = 0;
+    let usageReportedByProvider = false;
+    let providerReportedCostUsd: number | undefined;
+    let upstreamRequestId: string | undefined;
     let sawDone = false;
     let sawFinishReason = false;
 
@@ -1061,12 +1188,15 @@ export async function createGatewayServer(
         signal,
       });
 
+      upstreamRequestId = extractUpstreamRequestId(upstreamRes.headers);
+      providerReportedCostUsd = parseProviderReportedCost(upstreamRes.headers);
+
       if (!upstreamRes.ok) {
         const errText = await upstreamRes.text().catch(() => '');
-        const safeErr = scrubText(errText.slice(0, 180));
+        const safeErr = scrubText(errText.slice(0, 180), apiKey ? [apiKey] : []);
         throw Object.assign(
           new Error(`HTTP ${upstreamRes.status} from ${provider.name}${safeErr ? `: ${safeErr}` : ''}`),
-          { statusCode: upstreamRes.status, firstChunkEmitted: false },
+          { statusCode: upstreamRes.status, firstChunkEmitted: false, upstreamRequestId },
         );
       }
 
@@ -1074,25 +1204,36 @@ export async function createGatewayServer(
         throw Object.assign(new Error(`Empty streaming body from ${provider.name}`), {
           statusCode: 502,
           firstChunkEmitted: false,
+          upstreamRequestId,
         });
       }
 
       const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
       if (!contentType.includes('text/event-stream')) {
-        // Provider returned non-SSE JSON despite stream=true; fall back to clean JSON parse before emitting headers
         const jsonData = (await upstreamRes.json()) as {
+          id?: string;
           choices?: Array<{
             message?: { content?: string | null; tool_calls?: unknown[] };
             finish_reason?: string | null;
           }>;
-          usage?: { prompt_tokens?: number; completion_tokens?: number };
+          usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number; total_cost?: number };
         };
+        if (!upstreamRequestId && jsonData.id) upstreamRequestId = jsonData.id;
         const content = jsonData.choices?.[0]?.message?.content ?? '';
+        usageReportedByProvider =
+          typeof jsonData.usage?.prompt_tokens === 'number' ||
+          typeof jsonData.usage?.completion_tokens === 'number';
+        providerReportedCostUsd =
+          providerReportedCostUsd ?? parseProviderReportedCost(upstreamRes.headers, jsonData.usage);
         const pTok = jsonData.usage?.prompt_tokens ?? promptTokens;
         const cTok = jsonData.usage?.completion_tokens ?? Math.max(1, Math.ceil(content.length / 4));
         res.setHeader('X-LiteGate-Cache', 'MISS');
         res.setHeader('X-LiteGate-Provider', provider.name);
-        res.setHeader('X-LiteGate-Request-Id', requestId);
+        res.setHeader('X-LiteGate-Request-Id', gatewayRequestId);
+        res.setHeader('X-Literoute-Request-Id', gatewayRequestId);
+        if (upstreamRequestId) {
+          res.setHeader('X-Literoute-Upstream-Request-Id', upstreamRequestId);
+        }
         res.setHeader('X-Request-Id', requestId);
         sendOpenAISseCompletion(res, {
           requestId,
@@ -1100,12 +1241,20 @@ export async function createGatewayServer(
           content,
           promptTokens: pTok,
           completionTokens: cTok,
-          xLitegate: { request_id: requestId, routed_provider: provider.name },
+          xLitegate: {
+            request_id: requestId,
+            gateway_request_id: gatewayRequestId,
+            ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}),
+            routed_provider: provider.name,
+          },
         });
         return {
           content,
           promptTokens: pTok,
           completionTokens: cTok,
+          usageReportedByProvider,
+          providerReportedCostUsd,
+          upstreamRequestId,
           ttftMs: Date.now() - startMs,
           firstChunkEmitted: true,
         };
@@ -1121,7 +1270,11 @@ export async function createGatewayServer(
         res.setHeader('X-Accel-Buffering', 'no');
         res.setHeader('X-LiteGate-Cache', 'MISS');
         res.setHeader('X-LiteGate-Provider', provider.name);
-        res.setHeader('X-LiteGate-Request-Id', requestId);
+        res.setHeader('X-LiteGate-Request-Id', gatewayRequestId);
+        res.setHeader('X-Literoute-Request-Id', gatewayRequestId);
+        if (upstreamRequestId) {
+          res.setHeader('X-Literoute-Upstream-Request-Id', upstreamRequestId);
+        }
         res.setHeader('X-Request-Id', requestId);
         res.flushHeaders();
       };
@@ -1136,6 +1289,7 @@ export async function createGatewayServer(
               statusCode: 499,
               cancelled: true,
               firstChunkEmitted,
+              upstreamRequestId,
             });
           }
 
@@ -1147,20 +1301,22 @@ export async function createGatewayServer(
           }
 
           if (frame.type === 'error') {
-            const safeMsg = scrubText(frame.data || 'Upstream SSE error');
+            const safeMsg = scrubText(frame.data || 'Upstream SSE error', apiKey ? [apiKey] : []);
             throw Object.assign(new Error(safeMsg), {
               statusCode: 502,
               firstChunkEmitted,
+              upstreamRequestId,
             });
           }
 
           if (frame.data) {
             let parsedChunk: {
+              id?: string;
               choices?: Array<{
                 delta?: { content?: string | null };
                 finish_reason?: string | null;
               }>;
-              usage?: { prompt_tokens?: number; completion_tokens?: number };
+              usage?: { prompt_tokens?: number; completion_tokens?: number; cost?: number; total_cost?: number };
             };
             try {
               parsedChunk = JSON.parse(frame.data) as typeof parsedChunk;
@@ -1168,9 +1324,13 @@ export async function createGatewayServer(
               throw Object.assign(new Error('Malformed JSON frame received from upstream SSE stream'), {
                 statusCode: 502,
                 firstChunkEmitted,
+                upstreamRequestId,
               });
             }
 
+            if (!upstreamRequestId && typeof parsedChunk.id === 'string') {
+              upstreamRequestId = parsedChunk.id;
+            }
             const choice = parsedChunk.choices?.[0];
             if (typeof choice?.delta?.content === 'string') {
               assembledContent += choice.delta.content;
@@ -1181,9 +1341,15 @@ export async function createGatewayServer(
             if (parsedChunk.usage) {
               if (typeof parsedChunk.usage.prompt_tokens === 'number') {
                 promptTokens = parsedChunk.usage.prompt_tokens;
+                usageReportedByProvider = true;
               }
               if (typeof parsedChunk.usage.completion_tokens === 'number') {
                 completionTokens = parsedChunk.usage.completion_tokens;
+                usageReportedByProvider = true;
+              }
+              const chunkCost = parseProviderReportedCost(upstreamRes.headers, parsedChunk.usage);
+              if (chunkCost !== undefined) {
+                providerReportedCostUsd = chunkCost;
               }
             }
 
@@ -1198,6 +1364,7 @@ export async function createGatewayServer(
                 statusCode: 499,
                 cancelled: true,
                 firstChunkEmitted,
+                upstreamRequestId,
               });
             }
           }
@@ -1222,6 +1389,7 @@ export async function createGatewayServer(
           statusCode: 502,
           code: 'stream_truncated',
           firstChunkEmitted,
+          upstreamRequestId,
         });
       }
 
@@ -1242,6 +1410,9 @@ export async function createGatewayServer(
         content: assembledContent,
         promptTokens,
         completionTokens,
+        usageReportedByProvider,
+        providerReportedCostUsd,
+        upstreamRequestId,
         ttftMs,
         firstChunkEmitted,
       };
@@ -1258,13 +1429,14 @@ export async function createGatewayServer(
           statusCode: 499,
           cancelled: true,
           firstChunkEmitted,
+          upstreamRequestId,
         });
       }
 
       const safeMessage =
         didTimeout() || (err instanceof Error && err.name === 'AbortError')
           ? `Upstream stream timeout after ${timeoutMs}ms`
-          : scrubText(err instanceof Error ? err.message : 'Upstream stream error');
+          : scrubText(err instanceof Error ? err.message : 'Upstream stream error', apiKey ? [apiKey] : []);
       const statusCode =
         didTimeout() || (err instanceof Error && err.name === 'AbortError')
           ? 504
@@ -1283,6 +1455,7 @@ export async function createGatewayServer(
         statusCode,
         code,
         firstChunkEmitted,
+        upstreamRequestId,
       });
     } finally {
       signal.removeEventListener('abort', onAbortCancelReader);
@@ -1317,6 +1490,7 @@ export async function createGatewayServer(
     upstreamModel: string;
     messages: unknown[];
     timeoutMs: number;
+    gatewayRequestId?: string;
     maxTokens?: number;
     temperature?: number;
     tools?: unknown[];
@@ -1370,6 +1544,7 @@ export async function createGatewayServer(
   async function streamOpenAICompatibleWithRotation(params: {
     res: Response;
     requestId: string;
+    gatewayRequestId: string;
     provider: ProviderConfig;
     upstreamModel: string;
     messages: unknown[];
@@ -1531,30 +1706,48 @@ export async function createGatewayServer(
       typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
         ? req.headers['x-request-id'].trim().slice(0, 64)
         : '';
-    const requestId = callerReqId || `req_${crypto.randomBytes(4).toString('hex')}`;
-    res.setHeader('X-Request-Id', requestId);
+    const gatewayRequestId = `gw_${crypto.randomBytes(6).toString('hex')}`;
+    const appRequestId = callerReqId || gatewayRequestId;
+    const requestId = appRequestId;
+    const presentedToken = extractBearerOrApiKey(req);
+    const reqSecrets = presentedToken ? [presentedToken] : [];
+    res.setHeader('X-Request-Id', appRequestId);
+    res.setHeader('X-Literoute-Request-Id', gatewayRequestId);
 
     const forbidden = detectForbiddenRequestOverrides(req.body);
     if (forbidden.length > 0) {
+      recordSecurityEvent({
+        type: 'forbidden_upstream_override',
+        requestId: gatewayRequestId,
+        detail: `Rejected forbidden request override field(s): ${forbidden.join(', ')}`,
+        extraSecrets: reqSecrets,
+      });
       res.status(400).json({
         error: {
           message: `Request upstream destination/credential overrides (${forbidden.join(', ')}) are forbidden. Configure upstreams in trusted gateway config only.`,
           type: 'invalid_request_error',
           code: 'forbidden_upstream_override',
         },
-        x_litegate: { request_id: requestId },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
 
     const authResult = authenticateInferenceKey(req);
     if (!authResult.ok) {
+      recordSecurityEvent({
+        type: 'auth_failed',
+        requestId: gatewayRequestId,
+        detail: `Inference authentication failed (${authResult.code})`,
+        extraSecrets: reqSecrets,
+      });
       res.status(authResult.status).json({
         error: {
-          message: authResult.message,
+          message: scrubText(authResult.message, reqSecrets),
           type: 'authentication_error',
           code: authResult.code,
         },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
@@ -1566,20 +1759,39 @@ export async function createGatewayServer(
           message: 'Field "messages" must be a non-empty array of messages.',
           type: 'invalid_request_error',
         },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
 
     // Backend-only user attribution (forged client identity headers are discarded)
     const attribution = resolveBackendUserAttribution(req.headers, virtualKey);
+    if (attribution.discardedHeaders.length > 0) {
+      recordSecurityEvent({
+        type: 'forged_identity_header',
+        keyId: virtualKey.id,
+        appId: virtualKey.appId,
+        requestId: gatewayRequestId,
+        detail: `Stripped untrusted client identity header(s): ${attribution.discardedHeaders.join(', ')}`,
+        extraSecrets: reqSecrets,
+      });
+    }
     if (!attribution.valid) {
+      recordSecurityEvent({
+        type: 'forged_identity_header',
+        keyId: virtualKey.id,
+        appId: virtualKey.appId,
+        requestId: gatewayRequestId,
+        detail: attribution.error || 'Invalid attribution header.',
+        extraSecrets: reqSecrets,
+      });
       res.status(400).json({
         error: {
-          message: attribution.error || 'Invalid attribution header.',
+          message: scrubText(attribution.error || 'Invalid attribution header.', reqSecrets),
           type: 'invalid_request_error',
           code: 'invalid_attribution_header',
         },
-        x_litegate: { request_id: requestId },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
@@ -1588,13 +1800,24 @@ export async function createGatewayServer(
     // Enforce alias allowlist and block raw provider/model bypass
     const aliasCheck = isAliasAllowedForKey(virtualKey, requestedModel);
     if (!aliasCheck.allowed) {
+      recordSecurityEvent({
+        type: 'alias_forbidden',
+        keyId: virtualKey.id,
+        appId: virtualKey.appId,
+        requestId: gatewayRequestId,
+        detail: `Key '${virtualKey.name}' denied alias '${requestedModel}'`,
+        extraSecrets: reqSecrets,
+      });
       res.status(403).json({
         error: {
-          message: aliasCheck.reason || `Alias '${requestedModel}' is not allowed for this key.`,
+          message: scrubText(
+            aliasCheck.reason || `Alias '${requestedModel}' is not allowed for this key.`,
+            reqSecrets,
+          ),
           type: 'permission_error',
           code: 'alias_not_allowed',
         },
-        x_litegate: { request_id: requestId },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
@@ -1669,8 +1892,18 @@ export async function createGatewayServer(
     });
 
     if (!quotaAcquire.allowed || !quotaAcquire.reservationId) {
+      recordSecurityEvent({
+        type: 'quota_rejected',
+        keyId: virtualKey.id,
+        appId: virtualKey.appId,
+        requestId: gatewayRequestId,
+        detail: quotaAcquire.reason || 'Quota limit reached',
+        extraSecrets: reqSecrets,
+      });
       const logEntry: RequestLogEntry = {
-        id: requestId,
+        id: gatewayRequestId,
+        appRequestId,
+        gatewayRequestId,
         timestamp: Date.now(),
         virtualKeyId: virtualKey.id,
         virtualKeyName: virtualKey.name,
@@ -1688,6 +1921,9 @@ export async function createGatewayServer(
         tokensSavedByCompression,
         tokensPerSecond: 0,
         costUsd: 0,
+        costStatus: 'estimated',
+        usageSource: 'estimated',
+        pricingVersion: PRICING_VERSION,
         savedUsd: 0,
         fallbackCount: 0,
         mode: 'live',
@@ -1696,7 +1932,7 @@ export async function createGatewayServer(
         maxTokens: effectiveMaxTokens,
         ...(capturedPrompt ? { promptMessages: capturedPrompt } : {}),
         hops: [],
-        errorMessage: quotaAcquire.reason,
+        errorMessage: scrubText(quotaAcquire.reason || 'Quota exceeded', reqSecrets),
       };
       appendLog(logEntry);
       recordTrafficSample({ fallback: false, error: true, latencyMs: logEntry.latencyMs });
@@ -2013,7 +2249,8 @@ export async function createGatewayServer(
             if (stream && protocol === 'openai' && candidate.provider.protocol === 'openai-compatible') {
               const streamRes = await streamOpenAICompatibleWithRotation({
                 res,
-                requestId,
+                requestId: appRequestId,
+                gatewayRequestId,
                 provider: candidate.provider,
                 upstreamModel: candidate.target.upstreamModel,
                 messages: upstreamMessages,
@@ -2030,11 +2267,14 @@ export async function createGatewayServer(
               const hopLatency = Date.now() - hopStart;
               const totalLatency = Date.now() - startMs;
               const totalTokens = streamRes.promptTokens + streamRes.completionTokens;
-              const { costUsd, savedUsd } = calculateRequestCost(
-                streamRes.promptTokens,
-                streamRes.completionTokens,
-                candidate.provider,
-              );
+              const classified = classifyRequestCost({
+                promptTokens: streamRes.promptTokens,
+                completionTokens: streamRes.completionTokens,
+                provider: candidate.provider,
+                usageReportedByProvider: streamRes.usageReportedByProvider,
+                providerReportedCostUsd: streamRes.providerReportedCostUsd,
+              });
+              const { costUsd, savedUsd, costStatus, usageSource, pricingVersion } = classified;
 
               hops.push({
                 providerId: candidate.provider.id,
@@ -2066,7 +2306,10 @@ export async function createGatewayServer(
               releaseReservation({ actualTokens: totalTokens, actualCostUsd: costUsd, succeeded: true });
 
               const logEntry: RequestLogEntry = {
-                id: requestId,
+                id: gatewayRequestId,
+                appRequestId,
+                gatewayRequestId,
+                ...(streamRes.upstreamRequestId ? { upstreamRequestId: streamRes.upstreamRequestId } : {}),
                 timestamp: Date.now(),
                 virtualKeyId: virtualKey.id,
                 virtualKeyName: virtualKey.name,
@@ -2085,6 +2328,9 @@ export async function createGatewayServer(
                 tokensSavedByCompression,
                 tokensPerSecond: computeTokensPerSecond(streamRes.completionTokens, totalLatency),
                 costUsd,
+                costStatus,
+                usageSource,
+                pricingVersion,
                 savedUsd,
                 fallbackCount: failedAttempts,
                 mode: 'live',
@@ -2108,6 +2354,9 @@ export async function createGatewayServer(
             let finishReason: string | null = 'stop';
             let promptTokens = 0;
             let completionTokens = 0;
+            let usageReportedByProvider = false;
+            let providerReportedCostUsd: number | undefined;
+            let upstreamRequestId: string | undefined;
             let keySource = 'Server Env';
 
             if (candidate.provider.protocol === 'gemini-sdk') {
@@ -2119,6 +2368,7 @@ export async function createGatewayServer(
               content = gemRes.content;
               promptTokens = gemRes.promptTokens;
               completionTokens = gemRes.completionTokens;
+              usageReportedByProvider = true;
               keySource = 'Env: GEMINI_API_KEY';
             } else {
               const oaiRes = await dispatchToOpenAICompatibleWithRotation({
@@ -2126,6 +2376,7 @@ export async function createGatewayServer(
                 upstreamModel: candidate.target.upstreamModel,
                 messages: upstreamMessages,
                 timeoutMs: remainingMs,
+                gatewayRequestId,
                 maxTokens: effectiveMaxTokens,
                 temperature,
                 tools,
@@ -2138,17 +2389,23 @@ export async function createGatewayServer(
               finishReason = oaiRes.finishReason;
               promptTokens = oaiRes.promptTokens;
               completionTokens = oaiRes.completionTokens;
+              usageReportedByProvider = oaiRes.usageReportedByProvider;
+              providerReportedCostUsd = oaiRes.providerReportedCostUsd;
+              upstreamRequestId = oaiRes.upstreamRequestId;
               keySource = oaiRes.keySource;
             }
 
             const hopLatency = Date.now() - hopStart;
             const totalLatency = Date.now() - startMs;
             const totalTokens = promptTokens + completionTokens;
-            const { costUsd, savedUsd } = calculateRequestCost(
+            const classified = classifyRequestCost({
               promptTokens,
               completionTokens,
-              candidate.provider,
-            );
+              provider: candidate.provider,
+              usageReportedByProvider,
+              providerReportedCostUsd,
+            });
+            const { costUsd, savedUsd, costStatus, usageSource, pricingVersion } = classified;
 
             hops.push({
               providerId: candidate.provider.id,
@@ -2195,7 +2452,9 @@ export async function createGatewayServer(
             }
 
             const xLitegate = {
-              request_id: requestId,
+              request_id: appRequestId,
+              gateway_request_id: gatewayRequestId,
+              ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}),
               requested_alias: resolvedAlias,
               routed_provider: candidate.provider.name,
               ...(attributedUser ? { attributed_user: attributedUser } : {}),
@@ -2207,12 +2466,18 @@ export async function createGatewayServer(
               detected_intent: detectedIntent,
               routing_reason: routingReason,
               cost_usd: costUsd,
+              cost_status: costStatus,
+              usage_source: usageSource,
+              pricing_version: pricingVersion,
               saved_usd: savedUsd,
               hops,
             };
 
             const logEntry: RequestLogEntry = {
-              id: requestId,
+              id: gatewayRequestId,
+              appRequestId,
+              gatewayRequestId,
+              ...(upstreamRequestId ? { upstreamRequestId } : {}),
               timestamp: Date.now(),
               virtualKeyId: virtualKey.id,
               virtualKeyName: virtualKey.name,
@@ -2230,6 +2495,9 @@ export async function createGatewayServer(
               tokensSavedByCompression,
               tokensPerSecond: computeTokensPerSecond(completionTokens, totalLatency),
               costUsd,
+              costStatus,
+              usageSource,
+              pricingVersion,
               savedUsd,
               fallbackCount: failedAttempts,
               mode: 'live',
@@ -2254,7 +2522,7 @@ export async function createGatewayServer(
             const responseBody =
               protocol === 'anthropic'
                 ? formatAnthropicMessageResponse({
-                    requestId,
+                    requestId: appRequestId,
                     model: candidate.target.upstreamModel,
                     content: content ?? '',
                     promptTokens,
@@ -2262,7 +2530,7 @@ export async function createGatewayServer(
                     xLitegate,
                   })
                 : {
-                    id: `chatcmpl-${requestId}`,
+                    id: `chatcmpl-${gatewayRequestId}`,
                     object: 'chat.completion',
                     created: Math.floor(Date.now() / 1000),
                     model: candidate.target.upstreamModel,
@@ -2293,12 +2561,16 @@ export async function createGatewayServer(
               });
             }
 
-            res.setHeader('X-LiteGate-Cache', 'MISS');
+            res.setHeader('X-LiteGate-Cache', cacheEligible ? 'MISS' : 'BYPASS');
             res.setHeader('X-LiteGate-Provider', candidate.provider.name);
-            res.setHeader('X-LiteGate-Request-Id', requestId);
+            res.setHeader('X-LiteGate-Request-Id', gatewayRequestId);
+            res.setHeader('X-Literoute-Request-Id', gatewayRequestId);
+            if (upstreamRequestId) {
+              res.setHeader('X-Literoute-Upstream-Request-Id', upstreamRequestId);
+            }
             if (stream && protocol === 'openai') {
               sendOpenAISseCompletion(res, {
-                requestId,
+                requestId: appRequestId,
                 model: candidate.target.upstreamModel,
                 content: content ?? '',
                 promptTokens,
@@ -2320,7 +2592,7 @@ export async function createGatewayServer(
                 ? (err as { statusCode: number }).statusCode
                 : 502;
             const rawErrMessage = err instanceof Error ? err.message : 'Upstream request failed';
-            const errMessage = scrubText(rawErrMessage);
+            const errMessage = scrubText(rawErrMessage, reqSecrets);
 
             hops.push({
               providerId: candidate.provider.id,
@@ -2392,7 +2664,9 @@ export async function createGatewayServer(
 
       if (clientCancelled) {
         const cancelLog: RequestLogEntry = {
-          id: requestId,
+          id: gatewayRequestId,
+          appRequestId,
+          gatewayRequestId,
           timestamp: Date.now(),
           virtualKeyId: virtualKey.id,
           virtualKeyName: virtualKey.name,
@@ -2410,6 +2684,9 @@ export async function createGatewayServer(
           tokensSavedByCompression,
           tokensPerSecond: 0,
           costUsd: 0,
+          costStatus: 'missing-usage',
+          usageSource: 'estimated',
+          pricingVersion: PRICING_VERSION,
           savedUsd: 0,
           fallbackCount: failedAttempts,
           mode: 'live',
@@ -2441,7 +2718,9 @@ export async function createGatewayServer(
           : 503;
 
       const failLog: RequestLogEntry = {
-        id: requestId,
+        id: gatewayRequestId,
+        appRequestId,
+        gatewayRequestId,
         timestamp: Date.now(),
         virtualKeyId: virtualKey.id,
         virtualKeyName: virtualKey.name,
@@ -2459,6 +2738,9 @@ export async function createGatewayServer(
         tokensSavedByCompression,
         tokensPerSecond: 0,
         costUsd: 0,
+        costStatus: 'missing-usage',
+        usageSource: 'estimated',
+        pricingVersion: PRICING_VERSION,
         savedUsd: 0,
         fallbackCount: failedAttempts,
         mode: 'live',
@@ -2469,11 +2751,13 @@ export async function createGatewayServer(
         routingReason,
         ...(capturedPrompt ? { promptMessages: capturedPrompt } : {}),
         hops,
-        errorMessage:
+        errorMessage: scrubText(
           lastTerminalError ||
-          (hops.length === 0
-            ? `No enabled providers mapped to alias '${resolvedAlias}'.`
-            : 'All candidate providers failed, exceeded context window, or lack configured credentials.'),
+            (hops.length === 0
+              ? `No enabled providers mapped to alias '${resolvedAlias}'.`
+              : 'All candidate providers failed, exceeded context window, or lack configured credentials.'),
+          reqSecrets,
+        ),
       };
       appendLog(failLog);
       recordTrafficSample({ fallback: failedAttempts > 0, error: true, latencyMs: totalLatency });
@@ -2482,11 +2766,12 @@ export async function createGatewayServer(
       if (!res.headersSent && !res.writableEnded) {
         res.status(finalStatus).json({
           error: {
-            message: scrubText(failLog.errorMessage || 'Upstream exhausted'),
+            message: scrubText(failLog.errorMessage || 'Upstream exhausted', reqSecrets),
             type: finalStatus === 400 ? 'invalid_request_error' : 'upstream_exhausted',
           },
           x_litegate: {
-            request_id: requestId,
+            request_id: appRequestId,
+            gateway_request_id: gatewayRequestId,
             requested_alias: resolvedAlias,
             detected_intent: detectedIntent,
             routing_reason: routingReason,
@@ -2525,7 +2810,7 @@ export async function createGatewayServer(
       );
       res.setHeader(
         'Access-Control-Expose-Headers',
-        'X-LiteGate-Cache, X-LiteGate-Idempotent-Replay, X-LiteGate-Provider, X-LiteGate-Request-Id, X-Request-Id',
+        'X-LiteGate-Cache, X-LiteGate-Idempotent-Replay, X-LiteGate-Provider, X-LiteGate-Request-Id, X-Literoute-Request-Id, X-Literoute-Upstream-Request-Id, X-Request-Id',
       );
     }
     if (req.method === 'OPTIONS') {
@@ -2873,7 +3158,10 @@ export async function createGatewayServer(
     );
     virtualKey.recentWindow = limitCheck.prunedWindow;
 
-    const capturedDryPrompt = captureMessagesForLog(compressed.messages);
+    const shouldLogDryPrompts = gatewayState.router.logRawPrompts === true;
+    const capturedDryPrompt = shouldLogDryPrompts
+      ? captureMessagesForLog(compressed.messages)
+      : undefined;
 
     if (!limitCheck.allowed) {
       const blockedLog: RequestLogEntry = {
@@ -2893,11 +3181,14 @@ export async function createGatewayServer(
         tokensSavedByCompression,
         tokensPerSecond: 0,
         costUsd: 0,
+        costStatus: 'estimated',
+        usageSource: 'estimated',
+        pricingVersion: PRICING_VERSION,
         savedUsd: 0,
         fallbackCount: 0,
         mode: 'dry-run',
         protocol,
-        promptMessages: capturedDryPrompt,
+        ...(capturedDryPrompt ? { promptMessages: capturedDryPrompt } : {}),
         hops: [],
         errorMessage: limitCheck.reason,
       };
@@ -3028,13 +3319,16 @@ export async function createGatewayServer(
         tokensSavedByCompression,
         tokensPerSecond: 0,
         costUsd: 0,
+        costStatus: 'missing-usage',
+        usageSource: 'estimated',
+        pricingVersion: PRICING_VERSION,
         savedUsd: 0,
         fallbackCount: failedAttempts,
         mode: 'dry-run',
         protocol,
         detectedIntent,
         routingReason,
-        promptMessages: capturedDryPrompt,
+        ...(capturedDryPrompt ? { promptMessages: capturedDryPrompt } : {}),
         hops,
         errorMessage:
           'No eligible provider could handle this request (disabled, circuit-open, or context window too small).',
@@ -3079,14 +3373,21 @@ export async function createGatewayServer(
       tokensSavedByCompression,
       tokensPerSecond: computeTokensPerSecond(completionTokens, totalLatency),
       costUsd,
+      costStatus: 'estimated',
+      usageSource: 'estimated',
+      pricingVersion: PRICING_VERSION,
       savedUsd,
       fallbackCount: failedAttempts,
       mode: 'dry-run',
       protocol,
       detectedIntent,
       routingReason,
-      promptMessages: capturedDryPrompt,
-      responsePreview: `[Dry-Run Simulation] Routed via ${winner.provider.name} (${winner.upstreamModel}, ${winner.provider.contextWindow} ctx) in ${totalLatency}ms using ${protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions'}.${routingReason ? ` ${routingReason}.` : ''}`,
+      ...(capturedDryPrompt ? { promptMessages: capturedDryPrompt } : {}),
+      ...(shouldLogDryPrompts
+        ? {
+            responsePreview: `[Dry-Run Simulation] Routed via ${winner.provider.name} (${winner.upstreamModel}, ${winner.provider.contextWindow} ctx) in ${totalLatency}ms using ${protocol === 'anthropic' ? '/v1/messages' : '/v1/chat/completions'}.${routingReason ? ` ${routingReason}.` : ''}`,
+          }
+        : {}),
       hops,
     };
 
@@ -3104,6 +3405,85 @@ export async function createGatewayServer(
 
   app.get('/api/gateway/overview', (_req: Request, res: Response) => {
     res.json(buildOverviewResponse());
+  });
+
+  app.get('/api/gateway/observability', (_req: Request, res: Response) => {
+    const now = Date.now();
+    const metrics = computeObservabilityMetrics(gatewayState.logs, gatewayState.providers);
+    const alerts = evaluateGatewayAlerts({
+      logs: gatewayState.logs,
+      keys: gatewayState.virtualKeys,
+      providers: gatewayState.providers,
+      securityEvents,
+      now,
+    });
+    res.json({
+      serverTime: now,
+      pricingVersion: PRICING_VERSION,
+      privacy: {
+        logRawPrompts: gatewayState.router.logRawPrompts === true,
+        enableSemanticCache: gatewayState.router.enableSemanticCache === true,
+      },
+      metrics,
+      alerts,
+      recentSecurityEvents: securityEvents.slice(0, 50),
+      recentAuditEvents: auditEvents.slice(0, 50),
+    });
+  });
+
+  app.get('/api/gateway/alerts', (_req: Request, res: Response) => {
+    const now = Date.now();
+    const alerts = evaluateGatewayAlerts({
+      logs: gatewayState.logs,
+      keys: gatewayState.virtualKeys,
+      providers: gatewayState.providers,
+      securityEvents,
+      now,
+    });
+    res.json({
+      serverTime: now,
+      thresholds: DEFAULT_ALERT_THRESHOLDS,
+      alerts,
+    });
+  });
+
+  app.get('/api/gateway/audit', (_req: Request, res: Response) => {
+    res.json({
+      serverTime: Date.now(),
+      events: auditEvents.slice(0, 100),
+    });
+  });
+
+  app.post('/api/gateway/logs/purge', (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { mode?: 'redact-prompts' | 'delete-all' | 'older-than'; olderThanMs?: number };
+    const mode = body.mode || 'redact-prompts';
+    let affected = 0;
+
+    if (mode === 'delete-all') {
+      affected = gatewayState.logs.length;
+      gatewayState.logs = [];
+    } else if (mode === 'older-than' && typeof body.olderThanMs === 'number' && body.olderThanMs >= 0) {
+      const cutoff = Date.now() - body.olderThanMs;
+      const before = gatewayState.logs.length;
+      gatewayState.logs = gatewayState.logs.filter((l) => l.timestamp >= cutoff);
+      affected = before - gatewayState.logs.length;
+    } else {
+      for (const entry of gatewayState.logs) {
+        if (entry.promptMessages !== undefined || entry.responsePreview !== undefined) {
+          delete entry.promptMessages;
+          delete entry.responsePreview;
+          affected += 1;
+        }
+      }
+    }
+
+    recordAuditEvent({
+      action: 'logs.purge',
+      detail: `Purged logs (mode=${mode}, affected=${affected})`,
+    });
+    persistGatewayState(gatewayState);
+    broadcastState();
+    res.json({ ok: true, mode, affected });
   });
 
   app.get('/api/gateway/stream', (req: Request, res: Response) => {
@@ -3467,6 +3847,10 @@ export async function createGatewayServer(
     }
 
     gatewayState.router = next;
+    recordAuditEvent({
+      action: 'router.update',
+      detail: `Updated router settings (strategy=${next.strategy}, cache=${next.enableSemanticCache}, logRawPrompts=${Boolean(next.logRawPrompts)})`,
+    });
     if (proxyConfigChanged) {
       await reconcileProxyListener();
     }
@@ -3670,6 +4054,12 @@ export async function createGatewayServer(
     };
 
     gatewayState.virtualKeys.unshift(newKey);
+    recordAuditEvent({
+      action: 'key.create',
+      targetId: newKey.id,
+      detail: `Created virtual key '${newKey.name}' (app=${newKey.appId || 'unscoped'}, env=${newKey.environment || 'local'}, aliases=${newKey.allowedAliases.join(',')})`,
+      extraSecrets: [rawToken],
+    });
     persistGatewayState(gatewayState);
     broadcastState();
 
@@ -3717,6 +4107,12 @@ export async function createGatewayServer(
     }
 
     gatewayState.virtualKeys.unshift(newKey);
+    recordAuditEvent({
+      action: 'key.rotate',
+      targetId: newKey.id,
+      detail: `Rotated key '${oldKey.id}' -> '${newKey.id}' (overlapSec=${overlapSec})`,
+      extraSecrets: [rawToken],
+    });
     persistGatewayState(gatewayState);
     broadcastState();
 
@@ -3739,6 +4135,11 @@ export async function createGatewayServer(
     const target = gatewayState.virtualKeys[idx];
     target.active = false;
     target.expiresAt = Date.now();
+    recordAuditEvent({
+      action: 'key.revoke',
+      targetId: target.id,
+      detail: `Revoked virtual key '${target.name}' (${target.id})`,
+    });
     persistGatewayState(gatewayState);
     broadcastState();
     res.json({
@@ -3960,8 +4361,8 @@ export async function createGatewayServer(
       rpmLimit: 10000,
       rpdLimit: 100000,
       contextWindow: reg.contextWindow ?? '128k',
-      inputCostPer1M: 0,
-      outputCostPer1M: 0,
+      inputCostPer1M: reg.inputCostPer1M ?? 0,
+      outputCostPer1M: reg.outputCostPer1M ?? 0,
       commercialBaselinePer1M: 2.0,
       simulatedOutage: false,
       avgLatencyMs: 25,

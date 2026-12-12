@@ -228,7 +228,7 @@ test('calculateRequestCost and generateLitellmYaml include keyless providers and
   const yaml = generateLitellmYaml(state.providers, state.modelGroups, state.router);
   assert.match(yaml, /model_name: zero-key-free/);
   assert.match(yaml, /api_key: not-required/);
-  assert.match(yaml, /semantic_cache: true/);
+  assert.match(yaml, /semantic_cache: false/);
   assert.match(yaml, /prompt_compression: balanced/);
 });
 
