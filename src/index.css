@@ -1,25 +1,78 @@
 @import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
+:root,
+html.dark {
+  --eco-bg: #0b0e14;
+  --eco-surface: #131722;
+  --eco-border: #2a2e39;
+  --eco-text: #d1d4dc;
+  --eco-muted: #787b86;
+  --eco-accent: #2962ff;
+  --eco-up: #26a69a;
+  --eco-down: #ef5350;
+  --eco-radius: 8px;
+  --eco-font: Inter, system-ui, sans-serif;
+}
+
+html:not(.dark) {
+  --eco-bg: #f8fafc;
+  --eco-surface: #ffffff;
+  --eco-border: #e2e8f0;
+  --eco-text: #0f172a;
+  --eco-muted: #64748b;
+  --eco-accent: #2962ff;
+  --eco-up: #0f766e;
+  --eco-down: #dc2626;
+}
+
 @theme {
-  --font-display: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-sans: "DM Sans", -apple-system, BlinkMacSystemFont, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-display: Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-sans: Inter, system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 
 @layer base {
+  html,
   body {
-    font-family: var(--font-sans);
+    background-color: var(--eco-bg);
+    color: var(--eco-text);
+    font-family: var(--eco-font);
+    overflow-x: clip;
+  }
+
+  body {
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   }
 
   h1, h2, h3, h4 {
-    font-family: var(--font-display);
+    font-family: var(--eco-font);
     text-wrap: balance;
   }
 
   .tabular-nums {
     font-variant-numeric: tabular-nums;
+  }
+}
+
+.eco-card {
+  background-color: var(--eco-surface);
+  border: 1px solid var(--eco-border);
+  border-radius: var(--eco-radius);
+}
+
+.mobile-nav-safe {
+  min-height: calc(56px + env(safe-area-inset-bottom, 0px));
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+@media (pointer: coarse) {
+  button,
+  a,
+  [role="button"],
+  select {
+    min-height: 44px;
+    min-width: 44px;
   }
 }
 

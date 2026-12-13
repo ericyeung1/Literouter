@@ -797,8 +797,15 @@ test('L04 end-to-end: correlation, TTFT/cancel/cost tracking, default cache/prom
     const alertsText = JSON.stringify(alertsJson);
     const auditText = JSON.stringify(auditJson);
     const exportText = await (await fetch(`${adminBase}/api/gateway/export`, { headers: adminHeaders })).text();
-    const diskStateText = fs.readFileSync(path.join(dataDir, 'gateway-store.json'), 'utf8');
-    const diskYamlText = fs.readFileSync(path.join(dataDir, 'litellm_config.yaml'), 'utf8');
+    const diskDbText = ['gateway.db', 'gateway.db-wal']
+      .map((f) => path.join(dataDir, f))
+      .filter((p) => fs.existsSync(p))
+      .map((p) => fs.readFileSync(p).toString('utf8'))
+      .join('\n');
+    assert.ok(diskDbText.length > 0, 'Expected SQLite WAL database files on disk');
+    const onDemandYamlText = await (
+      await fetch(`${adminBase}/api/gateway/export/litellm.yaml`, { headers: adminHeaders })
+    ).text();
 
     const allSurfaces: Array<[string, string]> = [
       ['state API', stateText],
@@ -806,8 +813,8 @@ test('L04 end-to-end: correlation, TTFT/cancel/cost tracking, default cache/prom
       ['alerts API', alertsText],
       ['audit API', auditText],
       ['export API', exportText],
-      ['disk gateway-store.json', diskStateText],
-      ['disk litellm_config.yaml', diskYamlText],
+      ['disk gateway.db (+wal)', diskDbText],
+      ['on-demand litellm.yaml', onDemandYamlText],
     ];
 
     const forbiddenStrings = [
@@ -849,7 +856,13 @@ test('L04 end-to-end: correlation, TTFT/cancel/cost tracking, default cache/prom
       }),
     });
     assert.ok(debugRes.status === 200 || debugRes.status === 402);
-    const diskWithDebug = fs.readFileSync(path.join(dataDir, 'gateway-store.json'), 'utf8');
+    const readDiskDb = () =>
+      ['gateway.db', 'gateway.db-wal']
+        .map((f) => path.join(dataDir, f))
+        .filter((p) => fs.existsSync(p))
+        .map((p) => fs.readFileSync(p).toString('utf8'))
+        .join('\n');
+    const diskWithDebug = readDiskDb();
     assert.ok(diskWithDebug.includes('OPT_IN_DEBUG_PROMPT_MARKER_111'));
 
     const purgeRes = await fetch(`${adminBase}/api/gateway/logs/purge`, {
@@ -858,10 +871,10 @@ test('L04 end-to-end: correlation, TTFT/cancel/cost tracking, default cache/prom
       body: JSON.stringify({ mode: 'redact-prompts' }),
     });
     assert.equal(purgeRes.status, 200);
-    const diskAfterPurge = fs.readFileSync(path.join(dataDir, 'gateway-store.json'), 'utf8');
+    const diskAfterPurge = readDiskDb();
     assert.ok(
       !diskAfterPurge.includes('OPT_IN_DEBUG_PROMPT_MARKER_111'),
-      'Retention purge must delete prompt bodies from persisted logs',
+      'Retention purge must delete prompt bodies from persisted SQLite WAL logs',
     );
   } finally {
     await gw.close();

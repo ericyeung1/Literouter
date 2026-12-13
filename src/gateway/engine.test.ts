@@ -251,12 +251,60 @@ test('captureMessagesForLog, computeTokensPerSecond, and computeGatewayTelemetry
   assert.equal(computeTokensPerSecond(0, 500), 0);
 
   const state = createInitialGatewayState();
+  assert.equal(state.logs.length, 0, 'Initial gateway state must not seed fake demo logs');
+  const sampleLogs = [
+    {
+      id: 'req_sample_1',
+      timestamp: Date.now() - 5000,
+      virtualKeyId: 'vk-local-dev',
+      virtualKeyName: 'Local',
+      requestedAlias: 'terminal-assistant',
+      routedProviderId: 'groq',
+      routedProviderName: 'Groq',
+      upstreamModel: 'llama-3.3-70b-versatile',
+      status: 'success' as const,
+      httpStatus: 200,
+      latencyMs: 250,
+      promptTokens: 400,
+      completionTokens: 200,
+      tokensPerSecond: 800,
+      costUsd: 0,
+      savedUsd: 0.0015,
+      fallbackCount: 0,
+      mode: 'live' as const,
+      hops: [],
+    },
+    {
+      id: 'req_sample_2',
+      timestamp: Date.now() - 2000,
+      virtualKeyId: 'vk-local-dev',
+      virtualKeyName: 'Local',
+      requestedAlias: 'terminal-assistant',
+      routedProviderId: 'cache',
+      routedProviderName: 'Semantic Cache',
+      upstreamModel: 'cached',
+      status: 'cache-hit' as const,
+      httpStatus: 200,
+      latencyMs: 2,
+      promptTokens: 100,
+      completionTokens: 50,
+      tokensPerSecond: 0,
+      costUsd: 0,
+      savedUsd: 0.0005,
+      fallbackCount: 0,
+      mode: 'live' as const,
+      hops: [],
+    },
+  ];
+  const sampleHistory = [
+    { label: '00:00', requests: 2, fallbacks: 0, errors: 0, avgLatencyMs: 126 },
+  ];
   const summary = computeGatewayTelemetryMetrics(
-    state.logs,
+    sampleLogs,
     state.providers,
     state.virtualKeys,
-    state.trafficHistory,
-    state.totalCacheHits,
+    sampleHistory,
+    1,
   );
   assert.ok(summary.totalTokensUsed > 0);
   assert.equal(summary.totalPromptTokens + summary.totalCompletionTokens, summary.totalTokensUsed);

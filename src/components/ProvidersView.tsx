@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { ExternalLink, KeyRound, Lock, Plus, Search, Trash2, X } from 'lucide-react';
-import { parseContextWindowTokens } from '../gateway/engine';
+import { parseContextWindowTokens } from '../gateway/intent';
 import type { ProviderCategory, ProviderConfig } from '../gateway/types';
 import type { CreateProviderPayload } from '../lib/api';
 

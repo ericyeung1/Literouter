@@ -5,11 +5,14 @@ import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { GoogleGenAI } from '@google/genai';
 import {
+  applyConfiguredModelOverrides,
+  createEmptyTrafficHistory,
   createInitialGatewayState,
   DEFAULT_LOGS,
   DEFAULT_MODEL_GROUPS,
   DEFAULT_PROVIDERS,
   DEFAULT_ROUTER_SETTINGS,
+  validateCatalogModelIds,
 } from './catalog.ts';
 import {
   buildSemanticCacheKey,
@@ -26,6 +29,7 @@ import {
   generateDockerfileContent,
   generateLitellmYaml,
   getEffectiveCircuitState,
+  getEffectiveRequestsLastMinute,
   isCommonPort,
   matchAllowedCorsOrigin,
   normalizeCorsOrigin,
@@ -35,21 +39,26 @@ import {
   truncatePreview,
   validateDockerGuiPort,
   validateProviderUrl,
+  validateProviderUrlWithDns,
   validateProxyPort,
   type AnthropicMessagesRequest,
+  type DnsLookupFn,
   type GatewayChatMessage,
 } from './engine.ts';
 import { resolveBackendUserAttribution } from './attribution.ts';
 import {
+  AlertWebhookDispatcher,
   classifyRequestCost,
   computeObservabilityMetrics,
   DEFAULT_ALERT_THRESHOLDS,
   evaluateGatewayAlerts,
   PRICING_VERSION,
+  renderPrometheusMetrics,
+  type AlertWebhookFormat,
   type SecurityEvent,
   type SecurityEventType,
 } from './observability.ts';
-import { QuotaReservationManager } from './quota.ts';
+import { QuotaReservationManager, syncVirtualKeyBudgetRollover } from './quota.ts';
 import {
   detectForbiddenRequestOverrides,
   parseTrustedProxies,
@@ -62,6 +71,7 @@ import {
   SseFrameParser,
   writeSseFrameWithBackpressure,
 } from './streaming.ts';
+import { GatewaySqliteStore } from './db.ts';
 import { ProviderSecretVault } from './vault.ts';
 import type {
   ActiveConnection,
@@ -77,6 +87,9 @@ import type {
   RouterSettings,
   VirtualKeyRecord,
 } from './types.ts';
+
+export const ECOSYSTEM_CONTRACT_VERSION = '1.0.0';
+const MAX_IDEMPOTENCY_ENTRIES = 1000;
 
 export interface GatewayServerOptions {
   port?: number;
@@ -102,6 +115,8 @@ export interface GatewayServerOptions {
   injectedSecrets?: Record<string, string>;
   vaultKey?: string;
   appUrl?: string;
+  /** Optional custom DNS resolver for deterministic SSRF testing */
+  dnsLookup?: DnsLookupFn;
 }
 
 export interface TestProviderRegistration {
@@ -166,7 +181,6 @@ export async function createGatewayServer(
   const envProxyPortEnabled = options.proxyPortEnabled;
   const dataDir = path.resolve(options.dataDir || path.resolve(process.cwd(), 'data'));
   const storePath = path.resolve(dataDir, 'gateway-store.json');
-  const yamlPath = path.resolve(dataDir, 'litellm_config.yaml');
   const startTime = Date.now();
 
   const adminToken = options.adminToken?.trim() || '';
@@ -186,12 +200,21 @@ export async function createGatewayServer(
   const injectedSecrets: Record<string, string> = { ...(options.injectedSecrets ?? {}) };
   const testProviderIds = new Set<string>();
 
+  const sqliteStore = new GatewaySqliteStore(dataDir);
   const secretVault = new ProviderSecretVault(dataDir, options.vaultKey ?? injectedSecrets.GATEWAY_VAULT_KEY);
   const quotaManager = new QuotaReservationManager();
+  const alertDispatcher = new AlertWebhookDispatcher({
+    allowLocalhost: allowFakeLocalhostProviders,
+    dnsLookup: options.dnsLookup,
+  });
 
   const semanticCache = new Map<string, CachedCompletionEntry>();
-  const idempotencyCache = new Map<string, { status: number; body: unknown; expiresAt: number }>();
+  const idempotencyCache = new Map<
+    string,
+    { status: number; body: unknown; payloadHash: string; expiresAt: number }
+  >();
   const activeConnections = new Map<string, ActiveConnection>();
+  const earlyErrorCodeCounts = new Map<string, number>();
   const sseClients = new Set<Response>();
   const securityEvents: SecurityEvent[] = [];
   const auditEvents: AuditEvent[] = [];
@@ -200,6 +223,40 @@ export async function createGatewayServer(
   let actualMainPort = configuredPort;
   let mainServer: http.Server | null = null;
   let proxyServer: http.Server | null = null;
+
+  function recordEarlyErrorMetric(
+    errorCode: string,
+    httpStatus: number,
+    alias = 'unknown',
+    appId = 'unscoped',
+  ): void {
+    const clean = (s: string) => s.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+    const key = `error_code="${clean(errorCode)}",http_status="${httpStatus}",alias="${clean(alias)}",app="${clean(appId)}"`;
+    earlyErrorCodeCounts.set(key, (earlyErrorCodeCounts.get(key) ?? 0) + 1);
+  }
+
+  function maybeDispatchAlertWebhooks(now = Date.now()): void {
+    const webhookUrl = gatewayState.router.alertWebhookUrl?.trim();
+    if (!webhookUrl) return;
+    const alerts = evaluateGatewayAlerts({
+      logs: gatewayState.logs,
+      keys: gatewayState.virtualKeys,
+      providers: gatewayState.providers,
+      securityEvents,
+      now,
+    });
+    if (alerts.length === 0) return;
+    void alertDispatcher
+      .dispatch({
+        webhookUrl,
+        format: gatewayState.router.alertWebhookFormat || 'generic',
+        alerts,
+        now,
+      })
+      .catch(() => {
+        // Never crash inference path on webhook failure
+      });
+  }
 
   function getSecretValue(envVarName: string): string {
     const fromInjected = injectedSecrets[envVarName]?.trim();
@@ -224,10 +281,11 @@ export async function createGatewayServer(
         const secVal = getSecretValue(p.secondaryEnvVar);
         if (secVal && secVal.length >= 6) out.add(secVal);
       }
-      if (!disableUiSecretVault && p.protocol !== 'gemini-sdk') {
-        for (const vs of secretVault.getRotatedSecrets(p.id)) {
-          if (vs.secret && vs.secret.length >= 6) out.add(vs.secret);
-        }
+    }
+    if (!disableUiSecretVault) {
+      // Read-only cached plaintext list: never invokes getRotatedSecrets() or corrupts cursors
+      for (const secret of secretVault.getCachedPlaintextSecrets()) {
+        out.add(secret);
       }
     }
     return Array.from(out);
@@ -245,7 +303,7 @@ export async function createGatewayServer(
     requestId?: string;
     extraSecrets?: string[];
   }): void {
-    securityEvents.unshift({
+    const ev: SecurityEvent = {
       id: `sec_${crypto.randomBytes(4).toString('hex')}`,
       timestamp: Date.now(),
       type: params.type,
@@ -253,9 +311,15 @@ export async function createGatewayServer(
       ...(params.appId ? { appId: params.appId } : {}),
       ...(params.requestId ? { requestId: params.requestId } : {}),
       detail: scrubText(params.detail, params.extraSecrets),
-    });
+    };
+    securityEvents.unshift(ev);
     if (securityEvents.length > 500) {
       securityEvents.length = 500;
+    }
+    try {
+      sqliteStore.insertSecurityEvent(ev);
+    } catch {
+      // Never throw on telemetry logging
     }
   }
 
@@ -266,16 +330,22 @@ export async function createGatewayServer(
     detail: string;
     extraSecrets?: string[];
   }): void {
-    auditEvents.unshift({
+    const ev: AuditEvent = {
       id: `aud_${crypto.randomBytes(4).toString('hex')}`,
       timestamp: Date.now(),
       actor: params.actor || (requireAdminAuth ? 'admin-token' : 'local-admin'),
       action: params.action,
       ...(params.targetId ? { targetId: params.targetId } : {}),
       detail: scrubText(params.detail, params.extraSecrets),
-    });
+    };
+    auditEvents.unshift(ev);
     if (auditEvents.length > 200) {
       auditEvents.length = 200;
+    }
+    try {
+      sqliteStore.insertAuditEvent(ev);
+    } catch {
+      // Never throw on audit logging
     }
   }
 
@@ -288,20 +358,23 @@ export async function createGatewayServer(
   function persistGatewayState(state: GatewayState): void {
     try {
       ensureDataDir();
-      const tmpPath = `${storePath}.tmp`;
-      fs.writeFileSync(tmpPath, JSON.stringify(state, null, 2), { encoding: 'utf-8', mode: 0o600 });
-      fs.renameSync(tmpPath, storePath);
-      const yaml = generateLitellmYaml(state.providers, state.modelGroups, state.router);
-      const tmpYaml = `${yamlPath}.tmp`;
-      fs.writeFileSync(tmpYaml, yaml, { encoding: 'utf-8', mode: 0o600 });
-      fs.renameSync(tmpYaml, yamlPath);
+      sqliteStore.saveFullState(state);
     } catch (err) {
       const safeErr = scrubText(err instanceof Error ? err.message : String(err));
       recordSecurityEvent({
         type: 'storage_failure',
-        detail: `Failed to persist gateway state: ${safeErr}`,
+        detail: `Failed to persist gateway state to SQLite: ${safeErr}`,
       });
       console.error('Failed to persist gateway state:', safeErr);
+    }
+  }
+
+  function persistHotPathMetrics(): void {
+    try {
+      sqliteStore.saveRuntimeMetrics(gatewayState, quotaManager.exportUserWindows(Date.now()));
+    } catch (err) {
+      const safeErr = scrubText(err instanceof Error ? err.message : String(err));
+      console.error('Failed to persist runtime metrics to SQLite WAL:', safeErr);
     }
   }
 
@@ -317,10 +390,42 @@ export async function createGatewayServer(
 
   function loadGatewayState(): GatewayState {
     ensureDataDir();
-    if (fs.existsSync(storePath)) {
+    let parsed: Partial<GatewayState> | null = null;
+    let loadedFromLegacyJson = false;
+
+    if (sqliteStore.hasPersistedConfig()) {
+      const snap = sqliteStore.loadSnapshot(150);
+      parsed = {
+        providers: snap.providers,
+        modelGroups: snap.modelGroups,
+        router: snap.router,
+        virtualKeys: snap.virtualKeys,
+        logs: snap.logs,
+        trafficHistory: snap.trafficHistory,
+        totalCacheHits: snap.totalCacheHits,
+        totalTokensCompressed: snap.totalTokensCompressed,
+      };
+      if (snap.auditEvents.length > 0) {
+        auditEvents.push(...snap.auditEvents.slice(0, 200));
+      }
+      if (snap.securityEvents.length > 0) {
+        securityEvents.push(...snap.securityEvents.slice(0, 500));
+      }
+      if (Object.keys(snap.userRateWindows).length > 0) {
+        quotaManager.importUserWindows(snap.userRateWindows, Date.now());
+      }
+    } else if (fs.existsSync(storePath)) {
       try {
         const raw = fs.readFileSync(storePath, 'utf-8');
-        const parsed = JSON.parse(raw) as Partial<GatewayState>;
+        parsed = JSON.parse(raw) as Partial<GatewayState>;
+        loadedFromLegacyJson = true;
+      } catch (err) {
+        console.error('Failed to read legacy gateway store, initializing defaults:', err);
+      }
+    }
+
+    if (parsed) {
+      try {
         if (Array.isArray(parsed.providers) && Array.isArray(parsed.virtualKeys)) {
           const existingIds = new Set(parsed.providers.map((p) => p.id));
           const migratedProviders: ProviderConfig[] = parsed.providers.map((p) => ({
@@ -417,14 +522,26 @@ export async function createGatewayServer(
             router: mergedRouter,
             virtualKeys: migratedKeys,
             logs: migratedLogs,
-            trafficHistory: Array.isArray(parsed.trafficHistory) ? parsed.trafficHistory : [],
-            totalCacheHits: typeof parsed.totalCacheHits === 'number' ? parsed.totalCacheHits : 186,
+            trafficHistory:
+              Array.isArray(parsed.trafficHistory) && parsed.trafficHistory.length > 0
+                ? parsed.trafficHistory
+                : createEmptyTrafficHistory(),
+            totalCacheHits: typeof parsed.totalCacheHits === 'number' ? parsed.totalCacheHits : 0,
             totalTokensCompressed:
               typeof parsed.totalTokensCompressed === 'number'
                 ? parsed.totalTokensCompressed
-                : 412800,
+                : 0,
           };
+          const overrideRes = applyConfiguredModelOverrides(
+            mergedState.providers,
+            mergedState.modelGroups,
+            { ...process.env, ...injectedSecrets },
+          );
+          for (const w of overrideRes.warnings) console.warn(`[Literouter] ${w}`);
           persistGatewayState(mergedState);
+          if (loadedFromLegacyJson && mergedState.logs.length > 0) {
+            sqliteStore.replaceLogs(mergedState.logs);
+          }
           return mergedState;
         }
       } catch (err) {
@@ -432,7 +549,7 @@ export async function createGatewayServer(
       }
     }
 
-    const initial = createInitialGatewayState();
+    const initial = createInitialGatewayState({ ...process.env, ...injectedSecrets });
     if (envProxyPort === 0) {
       initial.router.proxyPort = 0;
     } else if (envProxyPort !== undefined) {
@@ -455,6 +572,12 @@ export async function createGatewayServer(
   }
 
   const gatewayState: GatewayState = loadGatewayState();
+  for (const modelWarning of validateCatalogModelIds(
+    gatewayState.providers,
+    gatewayState.modelGroups,
+  )) {
+    console.warn(`[Literouter startup model validation] ${modelWarning}`);
+  }
 
   let proxyListenerStatus: ProxyListenerStatus = {
     enabled: gatewayState.router.proxyPortEnabled,
@@ -504,6 +627,17 @@ export async function createGatewayServer(
     semanticCache.set(key, entry);
   }
 
+  function setIdempotencyCache(
+    key: string,
+    entry: { status: number; body: unknown; payloadHash: string; expiresAt: number },
+  ): void {
+    if (idempotencyCache.size >= MAX_IDEMPOTENCY_ENTRIES) {
+      const oldestKey = idempotencyCache.keys().next().value;
+      if (oldestKey) idempotencyCache.delete(oldestKey);
+    }
+    idempotencyCache.set(key, entry);
+  }
+
   function buildOverviewResponse(): GatewayOverviewResponse {
     const now = Date.now();
     pruneCaches(now);
@@ -514,6 +648,7 @@ export async function createGatewayServer(
       const envConfigured = isEnvConfigured(p);
       return {
         ...p,
+        requestsLastMinute: getEffectiveRequestsLastMinute(p, now),
         circuitState: getEffectiveCircuitState(p, gatewayState.router, now),
         envConfigured,
         vaultSecrets,
@@ -522,6 +657,7 @@ export async function createGatewayServer(
     });
 
     const safeKeys: VirtualKeyRecord[] = gatewayState.virtualKeys.map((k) => {
+      syncVirtualKeyBudgetRollover(k, now);
       const { keyHash: _omitted, ...rest } = k;
       const cutoff = now - 60_000;
       return {
@@ -599,23 +735,75 @@ export async function createGatewayServer(
     }
   }
 
-  function recordTrafficSample(opts: {
-    fallback: boolean;
-    error: boolean;
-    latencyMs: number;
-  }): void {
-    const lastBucket = gatewayState.trafficHistory[gatewayState.trafficHistory.length - 1];
+  function broadcastDelta(latestLog?: RequestLogEntry): void {
+    if (sseClients.size === 0) return;
+    const overview = buildOverviewResponse();
+    const delta = {
+      type: 'delta',
+      serverTime: overview.serverTime,
+      metrics: overview.metrics,
+      activeConnections: overview.activeConnections,
+      cacheEntryCount: overview.cacheEntryCount,
+      trafficHistory: gatewayState.trafficHistory,
+      ...(latestLog ? { latestLog } : {}),
+    };
+    const payload = `event: delta\ndata: ${JSON.stringify(delta)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(payload);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  function recordTrafficSample(
+    opts: {
+      fallback: boolean;
+      error: boolean;
+      latencyMs: number;
+    },
+    now = Date.now(),
+  ): void {
+    if (gatewayState.trafficHistory.length === 0) {
+      gatewayState.trafficHistory = createEmptyTrafficHistory(now);
+    }
+    const d = new Date(now);
+    const bucketHour = Math.floor(d.getUTCHours() / 2) * 2;
+    const currentLabel = `${String(bucketHour).padStart(2, '0')}:00`;
+    let lastBucket = gatewayState.trafficHistory[gatewayState.trafficHistory.length - 1];
+    if (lastBucket && lastBucket.label !== currentLabel) {
+      gatewayState.trafficHistory.push({
+        label: currentLabel,
+        requests: 0,
+        fallbacks: 0,
+        errors: 0,
+        avgLatencyMs: 0,
+      });
+      while (gatewayState.trafficHistory.length > 12) {
+        gatewayState.trafficHistory.shift();
+      }
+      lastBucket = gatewayState.trafficHistory[gatewayState.trafficHistory.length - 1];
+    }
     if (!lastBucket) return;
     lastBucket.requests += 1;
     if (opts.fallback) lastBucket.fallbacks += 1;
     if (opts.error) lastBucket.errors += 1;
-    lastBucket.avgLatencyMs = Math.round(lastBucket.avgLatencyMs * 0.8 + opts.latencyMs * 0.2);
+    lastBucket.avgLatencyMs =
+      lastBucket.requests === 1
+        ? Math.round(opts.latencyMs)
+        : Math.round(lastBucket.avgLatencyMs * 0.8 + opts.latencyMs * 0.2);
   }
 
   function appendLog(entry: RequestLogEntry): void {
     gatewayState.logs.unshift(entry);
     if (gatewayState.logs.length > 150) {
       gatewayState.logs.length = 150;
+    }
+    try {
+      sqliteStore.insertRequestLog(entry);
+    } catch (err) {
+      console.error('Failed to insert request log into SQLite:', err);
     }
   }
 
@@ -758,7 +946,7 @@ export async function createGatewayServer(
 
   function jsonBodyErrorHandler(
     err: unknown,
-    _req: Request,
+    req: Request,
     res: Response,
     next: NextFunction,
   ): void {
@@ -766,6 +954,11 @@ export async function createGatewayServer(
       next();
       return;
     }
+    const reqId =
+      typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+        ? req.headers['x-request-id'].trim().slice(0, 64)
+        : `gw_${crypto.randomBytes(6).toString('hex')}`;
+    res.setHeader('X-Request-Id', reqId);
     const status = (err as { status?: number; statusCode?: number }).status ??
       (err as { statusCode?: number }).statusCode;
     const errType = (err as { type?: string }).type;
@@ -775,6 +968,7 @@ export async function createGatewayServer(
           message: `Request body exceeds maximum allowed size (${maxBodyBytes} bytes).`,
           type: 'invalid_request_error',
           code: 'payload_too_large',
+          request_id: reqId,
         },
       });
       return;
@@ -785,6 +979,7 @@ export async function createGatewayServer(
           message: 'Malformed JSON request body.',
           type: 'invalid_request_error',
           code: 'invalid_json',
+          request_id: reqId,
         },
       });
       return;
@@ -793,15 +988,121 @@ export async function createGatewayServer(
       error: {
         message: 'Internal gateway error.',
         type: 'server_error',
+        code: 'internal_error',
+        request_id: reqId,
       },
     });
   }
 
-  async function dispatchToGemini(
-    upstreamModel: string,
-    messages: GatewayChatMessage[],
-    timeoutMs: number,
-  ): Promise<{ content: string; promptTokens: number; completionTokens: number }> {
+  function buildGeminiRequestConfig(params: {
+    messages: GatewayChatMessage[];
+    maxTokens?: number;
+    temperature?: number;
+    tools?: unknown[];
+    toolChoice?: unknown;
+    responseFormat?: unknown;
+    abortSignal?: AbortSignal;
+  }): { contents: string; config: Record<string, unknown> } {
+    const systemText = params.messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n')
+      .trim();
+
+    const conversationText = params.messages
+      .filter((m) => m.role !== 'system')
+      .map((m) => `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${m.content}`)
+      .join('\n');
+
+    const config: Record<string, unknown> = {};
+    if (systemText) config.systemInstruction = systemText;
+    if (typeof params.maxTokens === 'number' && params.maxTokens > 0) {
+      config.maxOutputTokens = params.maxTokens;
+    }
+    if (typeof params.temperature === 'number') {
+      config.temperature = params.temperature;
+    }
+    if (params.abortSignal) {
+      config.abortSignal = params.abortSignal;
+    }
+
+    if (Array.isArray(params.tools) && params.tools.length > 0) {
+      const fnDecls = params.tools
+        .map((t) => {
+          const fn = (t as { function?: { name?: string; description?: string; parameters?: Record<string, unknown> } })
+            ?.function;
+          if (!fn || typeof fn.name !== 'string') return null;
+          return {
+            name: fn.name,
+            ...(fn.description ? { description: fn.description } : {}),
+            ...(fn.parameters ? { parametersJsonSchema: fn.parameters } : {}),
+          };
+        })
+        .filter(Boolean);
+      if (fnDecls.length > 0) {
+        config.tools = [{ functionDeclarations: fnDecls }];
+      }
+    }
+
+    if (params.toolChoice !== undefined) {
+      if (params.toolChoice === 'none') {
+        config.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
+      } else if (params.toolChoice === 'required') {
+        config.toolConfig = { functionCallingConfig: { mode: 'ANY' } };
+      } else if (params.toolChoice === 'auto') {
+        config.toolConfig = { functionCallingConfig: { mode: 'AUTO' } };
+      } else if (
+        typeof params.toolChoice === 'object' &&
+        params.toolChoice !== null &&
+        (params.toolChoice as { function?: { name?: string } }).function?.name
+      ) {
+        config.toolConfig = {
+          functionCallingConfig: {
+            mode: 'ANY',
+            allowedFunctionNames: [
+              (params.toolChoice as { function: { name: string } }).function.name,
+            ],
+          },
+        };
+      }
+    }
+
+    if (params.responseFormat && typeof params.responseFormat === 'object') {
+      const rf = params.responseFormat as {
+        type?: string;
+        json_schema?: { schema?: Record<string, unknown> };
+      };
+      if (rf.type === 'json_object') {
+        config.responseMimeType = 'application/json';
+      } else if (rf.type === 'json_schema') {
+        config.responseMimeType = 'application/json';
+        if (rf.json_schema?.schema) {
+          config.responseJsonSchema = rf.json_schema.schema;
+        }
+      }
+    }
+
+    return { contents: conversationText || 'Hello', config };
+  }
+
+  async function dispatchToGemini(params: {
+    upstreamModel: string;
+    messages: GatewayChatMessage[];
+    timeoutMs: number;
+    maxTokens?: number;
+    temperature?: number;
+    tools?: unknown[];
+    toolChoice?: unknown;
+    responseFormat?: unknown;
+    signal?: AbortSignal;
+  }): Promise<{
+    content: string | null;
+    toolCalls?: unknown[];
+    finishReason: string;
+    promptTokens: number;
+    completionTokens: number;
+    usageReportedByProvider: boolean;
+  }> {
     const apiKey = getSecretValue('GEMINI_API_KEY');
     if (!apiKey) {
       throw Object.assign(new Error('GEMINI_API_KEY is not configured in server environment'), {
@@ -809,44 +1110,362 @@ export async function createGatewayServer(
       });
     }
 
-    const ai = new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          'User-Agent': 'aistudio-build',
+    const { signal, cleanup, didTimeout } = combineAbortSignals(params.signal, params.timeoutMs);
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+          timeout: params.timeoutMs,
         },
-        timeout: timeoutMs,
-      },
-    });
+      });
 
-    const systemText = messages
-      .filter((m) => m.role === 'system')
-      .map((m) => m.content)
-      .join('\n')
-      .trim();
+      const { contents, config } = buildGeminiRequestConfig({
+        messages: params.messages,
+        maxTokens: params.maxTokens,
+        temperature: params.temperature,
+        tools: params.tools,
+        toolChoice: params.toolChoice,
+        responseFormat: params.responseFormat,
+        abortSignal: signal,
+      });
 
-    const conversationText = messages
-      .filter((m) => m.role !== 'system')
-      .map((m) => `${m.role === 'assistant' ? 'Assistant' : 'User'}: ${m.content}`)
-      .join('\n');
+      const response = await ai.models.generateContent({
+        model: params.upstreamModel,
+        contents,
+        config,
+      });
 
-    const response = await ai.models.generateContent({
-      model: upstreamModel,
-      contents: conversationText || 'Hello',
-      ...(systemText ? { config: { systemInstruction: systemText } } : {}),
-    });
+      const content = response.text ?? null;
+      const fnCalls = Array.isArray(response.functionCalls) ? response.functionCalls : [];
+      const toolCalls =
+        fnCalls.length > 0
+          ? fnCalls.map((fc, idx) => ({
+              id: fc.id || `call_gem_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+              type: 'function',
+              function: {
+                name: fc.name || 'unknown',
+                arguments: JSON.stringify(fc.args ?? {}),
+              },
+            }))
+          : undefined;
+      const usage = response.usageMetadata;
+      const usageReportedByProvider =
+        typeof usage?.promptTokenCount === 'number' ||
+        typeof usage?.candidatesTokenCount === 'number';
+      const promptTokens =
+        usage?.promptTokenCount ?? Math.max(12, Math.ceil(contents.length / 4));
+      const completionTokens =
+        usage?.candidatesTokenCount ??
+        Math.max(8, Math.ceil(((content || '') + JSON.stringify(toolCalls || '')).length / 4));
 
-    const content = response.text ?? '';
-    const usage = response.usageMetadata;
-    const promptTokens =
-      usage?.promptTokenCount ?? Math.max(12, Math.ceil(conversationText.length / 4));
-    const completionTokens =
-      usage?.candidatesTokenCount ?? Math.max(8, Math.ceil(content.length / 4));
-
-    return { content, promptTokens, completionTokens };
+      return {
+        content,
+        toolCalls,
+        finishReason: toolCalls && toolCalls.length > 0 ? 'tool_calls' : 'stop',
+        promptTokens,
+        completionTokens,
+        usageReportedByProvider,
+      };
+    } catch (err: unknown) {
+      if (params.signal?.aborted) {
+        throw Object.assign(new Error('Request cancelled by client'), {
+          statusCode: 499,
+          cancelled: true,
+        });
+      }
+      if (didTimeout() || (err instanceof Error && err.name === 'AbortError')) {
+        throw Object.assign(new Error(`Gemini upstream timeout after ${params.timeoutMs}ms`), {
+          statusCode: 504,
+        });
+      }
+      throw err;
+    } finally {
+      cleanup();
+    }
   }
 
-  function resolveOpenAIEndpointUrl(provider: ProviderConfig): string {
+  async function streamToGemini(params: {
+    res: Response;
+    requestId: string;
+    gatewayRequestId: string;
+    provider: ProviderConfig;
+    upstreamModel: string;
+    messages: GatewayChatMessage[];
+    timeoutMs: number;
+    maxTokens?: number;
+    temperature?: number;
+    tools?: unknown[];
+    toolChoice?: unknown;
+    responseFormat?: unknown;
+    signal: AbortSignal;
+    startMs: number;
+    protocol?: 'openai' | 'anthropic';
+  }): Promise<Omit<OpenAIStreamResult, 'keySource'>> {
+    const streamProtocol = params.protocol ?? 'openai';
+    const apiKey = getSecretValue('GEMINI_API_KEY');
+    if (!apiKey) {
+      throw Object.assign(new Error('GEMINI_API_KEY is not configured in server environment'), {
+        statusCode: 401,
+        firstChunkEmitted: false,
+      });
+    }
+
+    const { signal, cleanup, didTimeout } = combineAbortSignals(params.signal, params.timeoutMs);
+    let firstChunkEmitted = false;
+    let ttftMs: number | undefined;
+    let assembledContent = '';
+    let promptTokens = Math.max(12, Math.ceil(JSON.stringify(params.messages).length / 4));
+    let completionTokens = 0;
+    let usageReportedByProvider = false;
+    let emittedToolCall = false;
+
+    const created = Math.floor(Date.now() / 1000);
+    const chunkId = `chatcmpl-${params.gatewayRequestId}`;
+    const anthropicMsgId = `msg_${params.gatewayRequestId}`;
+
+    const ensureHeadersFlushed = () => {
+      if (firstChunkEmitted) return;
+      firstChunkEmitted = true;
+      ttftMs = Date.now() - params.startMs;
+      params.res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      params.res.setHeader('Cache-Control', 'no-cache');
+      params.res.setHeader('Connection', 'keep-alive');
+      params.res.setHeader('X-Accel-Buffering', 'no');
+      params.res.setHeader('X-LiteGate-Cache', 'MISS');
+      params.res.setHeader('X-LiteGate-Provider', params.provider.name);
+      params.res.setHeader('X-LiteGate-Request-Id', params.gatewayRequestId);
+      params.res.setHeader('X-Literoute-Request-Id', params.gatewayRequestId);
+      params.res.setHeader('X-Request-Id', params.requestId);
+      params.res.flushHeaders();
+      if (streamProtocol === 'anthropic') {
+        params.res.write(
+          `event: message_start\ndata: ${JSON.stringify({
+            type: 'message_start',
+            message: {
+              id: anthropicMsgId,
+              type: 'message',
+              role: 'assistant',
+              model: params.upstreamModel,
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: promptTokens, output_tokens: 0 },
+            },
+          })}\n\n`,
+        );
+        params.res.write(
+          `event: content_block_start\ndata: ${JSON.stringify({
+            type: 'content_block_start',
+            index: 0,
+            content_block: { type: 'text', text: '' },
+          })}\n\n`,
+        );
+      }
+    };
+
+    try {
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: { 'User-Agent': 'aistudio-build' },
+          timeout: params.timeoutMs,
+        },
+      });
+      const { contents, config } = buildGeminiRequestConfig({
+        messages: params.messages,
+        maxTokens: params.maxTokens,
+        temperature: params.temperature,
+        tools: params.tools,
+        toolChoice: params.toolChoice,
+        responseFormat: params.responseFormat,
+        abortSignal: signal,
+      });
+
+      const streamIter = await ai.models.generateContentStream({
+        model: params.upstreamModel,
+        contents,
+        config,
+      });
+
+      for await (const chunk of streamIter) {
+        if (params.signal.aborted) {
+          throw Object.assign(new Error('Client disconnected mid-stream'), {
+            statusCode: 499,
+            cancelled: true,
+            firstChunkEmitted,
+          });
+        }
+        const deltaText = chunk.text ?? '';
+        const fnCalls = Array.isArray(chunk.functionCalls) ? chunk.functionCalls : [];
+        if (chunk.usageMetadata) {
+          if (typeof chunk.usageMetadata.promptTokenCount === 'number') {
+            promptTokens = chunk.usageMetadata.promptTokenCount;
+            usageReportedByProvider = true;
+          }
+          if (typeof chunk.usageMetadata.candidatesTokenCount === 'number') {
+            completionTokens = chunk.usageMetadata.candidatesTokenCount;
+            usageReportedByProvider = true;
+          }
+        }
+
+        if (deltaText) {
+          assembledContent += deltaText;
+          ensureHeadersFlushed();
+          const wireFrame =
+            streamProtocol === 'anthropic'
+              ? `event: content_block_delta\ndata: ${JSON.stringify({
+                  type: 'content_block_delta',
+                  index: 0,
+                  delta: { type: 'text_delta', text: deltaText },
+                })}\n\n`
+              : `data: ${JSON.stringify({
+                  id: chunkId,
+                  object: 'chat.completion.chunk',
+                  created,
+                  model: params.upstreamModel,
+                  choices: [{ index: 0, delta: { content: deltaText }, finish_reason: null }],
+                })}\n\n`;
+          const ok = await writeSseFrameWithBackpressure(params.res, wireFrame, params.signal);
+          if (!ok) {
+            throw Object.assign(new Error('Client stream closed during write'), {
+              statusCode: 499,
+              cancelled: true,
+              firstChunkEmitted,
+            });
+          }
+        }
+
+        if (fnCalls.length > 0 && streamProtocol === 'openai') {
+          emittedToolCall = true;
+          ensureHeadersFlushed();
+          const toolDelta = fnCalls.map((fc, idx) => ({
+            index: idx,
+            id: fc.id || `call_gem_${idx}_${crypto.randomBytes(3).toString('hex')}`,
+            type: 'function',
+            function: {
+              name: fc.name || 'unknown',
+              arguments: JSON.stringify(fc.args ?? {}),
+            },
+          }));
+          const frame = {
+            id: chunkId,
+            object: 'chat.completion.chunk',
+            created,
+            model: params.upstreamModel,
+            choices: [{ index: 0, delta: { tool_calls: toolDelta }, finish_reason: null }],
+          };
+          await writeSseFrameWithBackpressure(
+            params.res,
+            `data: ${JSON.stringify(frame)}\n\n`,
+            params.signal,
+          );
+        }
+      }
+
+      if (completionTokens === 0 && assembledContent.length > 0) {
+        completionTokens = Math.max(1, Math.ceil(assembledContent.length / 4));
+      }
+
+      ensureHeadersFlushed();
+      if (streamProtocol === 'anthropic') {
+        await writeSseFrameWithBackpressure(
+          params.res,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          params.signal,
+        );
+        await writeSseFrameWithBackpressure(
+          params.res,
+          `event: message_delta\ndata: ${JSON.stringify({
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: completionTokens },
+          })}\n\n`,
+          params.signal,
+        );
+        await writeSseFrameWithBackpressure(
+          params.res,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+          params.signal,
+        );
+      } else {
+        const endFrame = {
+          id: chunkId,
+          object: 'chat.completion.chunk',
+          created,
+          model: params.upstreamModel,
+          choices: [
+            { index: 0, delta: {}, finish_reason: emittedToolCall ? 'tool_calls' : 'stop' },
+          ],
+          usage: {
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
+          },
+        };
+        await writeSseFrameWithBackpressure(
+          params.res,
+          `data: ${JSON.stringify(endFrame)}\n\n`,
+          params.signal,
+        );
+        await writeSseFrameWithBackpressure(params.res, 'data: [DONE]\n\n', params.signal);
+      }
+      if (!params.res.writableEnded) params.res.end();
+
+      return {
+        content: assembledContent,
+        promptTokens,
+        completionTokens,
+        usageReportedByProvider,
+        ttftMs,
+        firstChunkEmitted,
+      };
+    } catch (err: unknown) {
+      if (params.signal.aborted) {
+        if (!params.res.writableEnded) {
+          try {
+            params.res.end();
+          } catch {
+            // ignore
+          }
+        }
+        throw Object.assign(new Error('Request cancelled by client'), {
+          statusCode: 499,
+          cancelled: true,
+          firstChunkEmitted,
+        });
+      }
+      const isTimeout = didTimeout() || (err instanceof Error && err.name === 'AbortError');
+      const statusCode = isTimeout ? 504 : ((err as { statusCode?: number }).statusCode ?? 502);
+      const code = isTimeout ? 'upstream_timeout' : 'upstream_stream_error';
+      const safeMessage = scrubText(
+        isTimeout
+          ? `Gemini upstream stream timeout after ${params.timeoutMs}ms`
+          : err instanceof Error
+            ? err.message
+            : 'Gemini stream error',
+        [apiKey],
+      );
+      if (firstChunkEmitted && !params.res.writableEnded && !params.res.destroyed) {
+        params.res.write(
+          `event: error\ndata: ${JSON.stringify({ error: { code, message: safeMessage, request_id: params.requestId, status: statusCode } })}\n\n`,
+        );
+        params.res.end();
+      }
+      throw Object.assign(new Error(safeMessage), {
+        statusCode,
+        code,
+        firstChunkEmitted,
+      });
+    } finally {
+      cleanup();
+    }
+  }
+
+  async function resolveOpenAIEndpointUrl(provider: ProviderConfig): Promise<string> {
     let baseUrl = provider.baseUrl;
     if (baseUrl.includes('{account_id}')) {
       const accountId = getSecretValue('CLOUDFLARE_ACCOUNT_ID');
@@ -872,7 +1491,7 @@ export async function createGatewayServer(
           );
         }
       } else {
-        const check = validateProviderUrl(baseUrl);
+        const check = await validateProviderUrlWithDns(baseUrl, { lookup: options.dnsLookup });
         if (!check.valid) {
           throw Object.assign(new Error(`Blocked upstream URL: ${check.reason}`), {
             statusCode: 400,
@@ -985,7 +1604,7 @@ export async function createGatewayServer(
       signal: clientSignal,
     } = params;
 
-    const endpoint = resolveOpenAIEndpointUrl(provider);
+    const endpoint = await resolveOpenAIEndpointUrl(provider);
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (gatewayRequestId) {
       headers['X-Request-Id'] = gatewayRequestId;
@@ -1119,6 +1738,7 @@ export async function createGatewayServer(
     responseFormat?: unknown;
     signal: AbortSignal;
     startMs: number;
+    protocol?: 'openai' | 'anthropic';
   }): Promise<Omit<OpenAIStreamResult, 'keySource'>> {
     const {
       res,
@@ -1137,8 +1757,10 @@ export async function createGatewayServer(
       signal: clientSignal,
       startMs,
     } = params;
+    const streamProtocol = params.protocol ?? 'openai';
+    const anthropicMsgId = `msg_${gatewayRequestId}`;
 
-    const endpoint = resolveOpenAIEndpointUrl(provider);
+    const endpoint = await resolveOpenAIEndpointUrl(provider);
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'text/event-stream',
@@ -1161,6 +1783,7 @@ export async function createGatewayServer(
     let upstreamRequestId: string | undefined;
     let sawDone = false;
     let sawFinishReason = false;
+    let anthropicEnded = false;
 
     let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
     const onAbortCancelReader = () => {
@@ -1235,19 +1858,29 @@ export async function createGatewayServer(
           res.setHeader('X-Literoute-Upstream-Request-Id', upstreamRequestId);
         }
         res.setHeader('X-Request-Id', requestId);
-        sendOpenAISseCompletion(res, {
-          requestId,
-          model: upstreamModel,
-          content,
-          promptTokens: pTok,
-          completionTokens: cTok,
-          xLitegate: {
-            request_id: requestId,
-            gateway_request_id: gatewayRequestId,
-            ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}),
-            routed_provider: provider.name,
-          },
-        });
+        if (streamProtocol === 'anthropic') {
+          sendAnthropicSseCompletion(res, {
+            requestId: gatewayRequestId,
+            model: upstreamModel,
+            content,
+            promptTokens: pTok,
+            completionTokens: cTok,
+          });
+        } else {
+          sendOpenAISseCompletion(res, {
+            requestId,
+            model: upstreamModel,
+            content,
+            promptTokens: pTok,
+            completionTokens: cTok,
+            xLitegate: {
+              request_id: requestId,
+              gateway_request_id: gatewayRequestId,
+              ...(upstreamRequestId ? { upstream_request_id: upstreamRequestId } : {}),
+              routed_provider: provider.name,
+            },
+          });
+        }
         return {
           content,
           promptTokens: pTok,
@@ -1277,6 +1910,61 @@ export async function createGatewayServer(
         }
         res.setHeader('X-Request-Id', requestId);
         res.flushHeaders();
+        if (streamProtocol === 'anthropic') {
+          res.write(
+            `event: message_start\ndata: ${JSON.stringify({
+              type: 'message_start',
+              message: {
+                id: anthropicMsgId,
+                type: 'message',
+                role: 'assistant',
+                model: upstreamModel,
+                content: [],
+                stop_reason: null,
+                stop_sequence: null,
+                usage: { input_tokens: promptTokens, output_tokens: 0 },
+              },
+            })}\n\n`,
+          );
+          res.write(
+            `event: content_block_start\ndata: ${JSON.stringify({
+              type: 'content_block_start',
+              index: 0,
+              content_block: { type: 'text', text: '' },
+            })}\n\n`,
+          );
+        }
+      };
+
+      const finishAnthropicStream = async () => {
+        if (anthropicEnded || streamProtocol !== 'anthropic') return;
+        anthropicEnded = true;
+        ensureHeadersFlushed();
+        const finalOutTokens =
+          completionTokens > 0
+            ? completionTokens
+            : assembledContent.length > 0
+              ? Math.max(1, Math.ceil(assembledContent.length / 4))
+              : 0;
+        await writeSseFrameWithBackpressure(
+          res,
+          `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+          clientSignal,
+        );
+        await writeSseFrameWithBackpressure(
+          res,
+          `event: message_delta\ndata: ${JSON.stringify({
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: finalOutTokens },
+          })}\n\n`,
+          clientSignal,
+        );
+        await writeSseFrameWithBackpressure(
+          res,
+          `event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`,
+          clientSignal,
+        );
       };
 
       const parser = new SseFrameParser();
@@ -1295,8 +1983,12 @@ export async function createGatewayServer(
 
           if (frame.type === 'done') {
             sawDone = true;
-            ensureHeadersFlushed();
-            await writeSseFrameWithBackpressure(res, 'data: [DONE]\n\n', clientSignal);
+            if (streamProtocol === 'anthropic') {
+              await finishAnthropicStream();
+            } else {
+              ensureHeadersFlushed();
+              await writeSseFrameWithBackpressure(res, 'data: [DONE]\n\n', clientSignal);
+            }
             return;
           }
 
@@ -1332,8 +2024,9 @@ export async function createGatewayServer(
               upstreamRequestId = parsedChunk.id;
             }
             const choice = parsedChunk.choices?.[0];
-            if (typeof choice?.delta?.content === 'string') {
-              assembledContent += choice.delta.content;
+            const deltaText = typeof choice?.delta?.content === 'string' ? choice.delta.content : '';
+            if (deltaText) {
+              assembledContent += deltaText;
             }
             if (choice?.finish_reason) {
               sawFinishReason = true;
@@ -1353,19 +2046,42 @@ export async function createGatewayServer(
               }
             }
 
-            ensureHeadersFlushed();
-            const ok = await writeSseFrameWithBackpressure(
-              res,
-              `data: ${frame.data}\n\n`,
-              clientSignal,
-            );
-            if (!ok) {
-              throw Object.assign(new Error('Client stream closed during write'), {
-                statusCode: 499,
-                cancelled: true,
-                firstChunkEmitted,
-                upstreamRequestId,
-              });
+            if (streamProtocol === 'anthropic') {
+              ensureHeadersFlushed();
+              if (deltaText) {
+                const ok = await writeSseFrameWithBackpressure(
+                  res,
+                  `event: content_block_delta\ndata: ${JSON.stringify({
+                    type: 'content_block_delta',
+                    index: 0,
+                    delta: { type: 'text_delta', text: deltaText },
+                  })}\n\n`,
+                  clientSignal,
+                );
+                if (!ok) {
+                  throw Object.assign(new Error('Client stream closed during write'), {
+                    statusCode: 499,
+                    cancelled: true,
+                    firstChunkEmitted,
+                    upstreamRequestId,
+                  });
+                }
+              }
+            } else {
+              ensureHeadersFlushed();
+              const ok = await writeSseFrameWithBackpressure(
+                res,
+                `data: ${frame.data}\n\n`,
+                clientSignal,
+              );
+              if (!ok) {
+                throw Object.assign(new Error('Client stream closed during write'), {
+                  statusCode: 499,
+                  cancelled: true,
+                  firstChunkEmitted,
+                  upstreamRequestId,
+                });
+              }
             }
           }
         }
@@ -1394,8 +2110,12 @@ export async function createGatewayServer(
       }
 
       if (!sawDone && sawFinishReason) {
-        ensureHeadersFlushed();
-        await writeSseFrameWithBackpressure(res, 'data: [DONE]\n\n', clientSignal);
+        if (streamProtocol === 'anthropic') {
+          await finishAnthropicStream();
+        } else {
+          ensureHeadersFlushed();
+          await writeSseFrameWithBackpressure(res, 'data: [DONE]\n\n', clientSignal);
+        }
       }
 
       if (!res.writableEnded) {
@@ -1441,19 +2161,22 @@ export async function createGatewayServer(
         didTimeout() || (err instanceof Error && err.name === 'AbortError')
           ? 504
           : ((err as { statusCode?: number }).statusCode ?? 502);
-      const code = (err as { code?: string }).code ?? 'stream_error';
+      const code =
+        statusCode === 504
+          ? 'upstream_timeout'
+          : (err as { code?: string }).code ?? 'upstream_stream_error';
 
       // Once firstChunkEmitted is true, emit SSE error frame and close cleanly — NEVER replay or fallback!
       if (firstChunkEmitted && !res.writableEnded && !res.destroyed) {
         res.write(
-          `event: error\ndata: ${JSON.stringify({ error: { message: safeMessage, code, status: statusCode } })}\n\n`,
+          `event: error\ndata: ${JSON.stringify({ error: { code: 'upstream_stream_error', message: safeMessage, request_id: requestId, status: 502 } })}\n\n`,
         );
         res.end();
       }
 
       throw Object.assign(new Error(safeMessage), {
-        statusCode,
-        code,
+        statusCode: firstChunkEmitted ? 502 : statusCode,
+        code: firstChunkEmitted ? 'upstream_stream_error' : code,
         firstChunkEmitted,
         upstreamRequestId,
       });
@@ -1556,6 +2279,7 @@ export async function createGatewayServer(
     responseFormat?: unknown;
     signal: AbortSignal;
     startMs: number;
+    protocol?: 'openai' | 'anthropic';
   }): Promise<OpenAIStreamResult> {
     const { provider } = params;
     const keyAttempts = resolveProviderKeyAttempts(provider);
@@ -1673,6 +2397,72 @@ export async function createGatewayServer(
     res.end();
   }
 
+  function sendAnthropicSseCompletion(
+    res: Response,
+    params: {
+      requestId: string;
+      model: string;
+      content: string;
+      promptTokens: number;
+      completionTokens: number;
+    },
+  ): void {
+    const id = `msg_${params.requestId}`;
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders();
+
+    res.write(
+      `event: message_start\ndata: ${JSON.stringify({
+        type: 'message_start',
+        message: {
+          id,
+          type: 'message',
+          role: 'assistant',
+          model: params.model,
+          content: [],
+          stop_reason: null,
+          stop_sequence: null,
+          usage: { input_tokens: params.promptTokens, output_tokens: 0 },
+        },
+      })}\n\n`,
+    );
+    res.write(
+      `event: content_block_start\ndata: ${JSON.stringify({
+        type: 'content_block_start',
+        index: 0,
+        content_block: { type: 'text', text: '' },
+      })}\n\n`,
+    );
+
+    const text = params.content || '';
+    const chunkSize = 48;
+    for (let i = 0; i < text.length; i += chunkSize) {
+      const piece = text.slice(i, i + chunkSize);
+      res.write(
+        `event: content_block_delta\ndata: ${JSON.stringify({
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: piece },
+        })}\n\n`,
+      );
+    }
+
+    res.write(
+      `event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`,
+    );
+    res.write(
+      `event: message_delta\ndata: ${JSON.stringify({
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null },
+        usage: { output_tokens: params.completionTokens },
+      })}\n\n`,
+    );
+    res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+    res.end();
+  }
+
   async function executeUnifiedCompletion(params: {
     req: Request;
     res: Response;
@@ -1716,6 +2506,7 @@ export async function createGatewayServer(
 
     const forbidden = detectForbiddenRequestOverrides(req.body);
     if (forbidden.length > 0) {
+      recordEarlyErrorMetric('forbidden_upstream_override', 400, requestedModel);
       recordSecurityEvent({
         type: 'forbidden_upstream_override',
         requestId: gatewayRequestId,
@@ -1727,6 +2518,7 @@ export async function createGatewayServer(
           message: `Request upstream destination/credential overrides (${forbidden.join(', ')}) are forbidden. Configure upstreams in trusted gateway config only.`,
           type: 'invalid_request_error',
           code: 'forbidden_upstream_override',
+          request_id: appRequestId,
         },
         x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
@@ -1735,17 +2527,20 @@ export async function createGatewayServer(
 
     const authResult = authenticateInferenceKey(req);
     if (!authResult.ok) {
+      recordEarlyErrorMetric(authResult.code, authResult.status, requestedModel);
       recordSecurityEvent({
         type: 'auth_failed',
         requestId: gatewayRequestId,
         detail: `Inference authentication failed (${authResult.code})`,
         extraSecrets: reqSecrets,
       });
+      maybeDispatchAlertWebhooks();
       res.status(authResult.status).json({
         error: {
           message: scrubText(authResult.message, reqSecrets),
           type: 'authentication_error',
           code: authResult.code,
+          request_id: appRequestId,
         },
         x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
@@ -1758,6 +2553,8 @@ export async function createGatewayServer(
         error: {
           message: 'Field "messages" must be a non-empty array of messages.',
           type: 'invalid_request_error',
+          code: 'validation_failed',
+          request_id: appRequestId,
         },
         x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
@@ -1790,6 +2587,7 @@ export async function createGatewayServer(
           message: scrubText(attribution.error || 'Invalid attribution header.', reqSecrets),
           type: 'invalid_request_error',
           code: 'invalid_attribution_header',
+          request_id: appRequestId,
         },
         x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
@@ -1816,6 +2614,7 @@ export async function createGatewayServer(
           ),
           type: 'permission_error',
           code: 'alias_not_allowed',
+          request_id: appRequestId,
         },
         x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
@@ -1831,8 +2630,9 @@ export async function createGatewayServer(
             message: `Requested max_tokens (${maxTokens}) exceeds per-key output limit (${virtualKey.maxOutputTokens}) for '${virtualKey.name}'.`,
             type: 'invalid_request_error',
             code: 'output_limit_exceeded',
+            request_id: appRequestId,
           },
-          x_litegate: { request_id: requestId },
+          x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
         });
         return;
       }
@@ -1841,16 +2641,45 @@ export async function createGatewayServer(
       }
     }
 
+    // Explicit Idempotency-Key only (never treat correlation X-Request-Id as an idempotency key)
     const rawIdemKey =
-      (typeof req.headers['idempotency-key'] === 'string' &&
-        req.headers['idempotency-key'].trim()) ||
-      (typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()) ||
-      '';
+      typeof req.headers['idempotency-key'] === 'string'
+        ? req.headers['idempotency-key'].trim()
+        : '';
     const scopedIdemKey = rawIdemKey ? `${virtualKey.id}:${protocol}:${rawIdemKey}` : '';
+    const idemPayloadHash = scopedIdemKey
+      ? crypto
+          .createHash('sha256')
+          .update(
+            JSON.stringify({
+              model: requestedModel,
+              messages,
+              maxTokens: effectiveMaxTokens ?? null,
+              temperature: temperature ?? null,
+              tools: tools ?? null,
+              toolChoice: toolChoice ?? null,
+              responseFormat: responseFormat ?? null,
+            }),
+          )
+          .digest('hex')
+      : '';
     if (gatewayState.router.enableIdempotency && scopedIdemKey) {
       pruneCaches();
       const cachedIdem = idempotencyCache.get(scopedIdemKey);
       if (cachedIdem && cachedIdem.expiresAt > Date.now()) {
+        if (cachedIdem.payloadHash !== idemPayloadHash) {
+          res.status(400).json({
+            error: {
+              message:
+                'Idempotency-Key was previously used with a different request payload. Use a new Idempotency-Key for distinct requests.',
+              type: 'invalid_request_error',
+              code: 'idempotency_key_conflict',
+              request_id: appRequestId,
+            },
+            x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
+          });
+          return;
+        }
         res.setHeader('X-LiteGate-Idempotent-Replay', 'true');
         res.status(cachedIdem.status).json(cachedIdem.body);
         return;
@@ -1873,8 +2702,9 @@ export async function createGatewayServer(
           message: `Prompt size (~${estimatedPromptTokens.toLocaleString()} tokens) exceeds configured gateway max context limit (${gatewayState.router.maxContextTokens.toLocaleString()} tokens).`,
           type: 'invalid_request_error',
           code: 'context_length_exceeded',
+          request_id: appRequestId,
         },
-        x_litegate: { request_id: requestId },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
@@ -1900,6 +2730,9 @@ export async function createGatewayServer(
         detail: quotaAcquire.reason || 'Quota limit reached',
         extraSecrets: reqSecrets,
       });
+      const quotaErrorCode =
+        quotaAcquire.errorCode ??
+        (quotaAcquire.httpStatus === 402 ? 'budget_exceeded' : 'rate_limit_error');
       const logEntry: RequestLogEntry = {
         id: gatewayRequestId,
         appRequestId,
@@ -1932,12 +2765,14 @@ export async function createGatewayServer(
         maxTokens: effectiveMaxTokens,
         ...(capturedPrompt ? { promptMessages: capturedPrompt } : {}),
         hops: [],
+        errorCode: quotaErrorCode,
         errorMessage: scrubText(quotaAcquire.reason || 'Quota exceeded', reqSecrets),
       };
       appendLog(logEntry);
       recordTrafficSample({ fallback: false, error: true, latencyMs: logEntry.latencyMs });
-      persistGatewayState(gatewayState);
-      broadcastState();
+      persistHotPathMetrics();
+      broadcastDelta(logEntry);
+      maybeDispatchAlertWebhooks();
 
       if (quotaAcquire.retryAfterSec) {
         res.setHeader('Retry-After', String(quotaAcquire.retryAfterSec));
@@ -1946,8 +2781,10 @@ export async function createGatewayServer(
         error: {
           message: quotaAcquire.reason,
           type: quotaAcquire.httpStatus === 429 ? 'rate_limit_error' : 'policy_error',
+          code: quotaErrorCode,
+          request_id: appRequestId,
         },
-        x_litegate: { request_id: requestId },
+        x_litegate: { request_id: appRequestId, gateway_request_id: gatewayRequestId },
       });
       return;
     }
@@ -1985,7 +2822,11 @@ export async function createGatewayServer(
       gatewayState.router.enableSemanticCache &&
       (temperature === undefined || temperature <= 0.2);
     const cacheKey = cacheEligible
-      ? buildSemanticCacheKey(requestedModel, workingMessages, temperature)
+      ? buildSemanticCacheKey(requestedModel, workingMessages, temperature, {
+          virtualKeyId: virtualKey.id,
+          appId: virtualKey.appId,
+          attributedUser,
+        })
       : '';
 
     if (cacheEligible && cacheKey) {
@@ -2057,8 +2898,8 @@ export async function createGatewayServer(
         });
         appendLog(logEntry);
         recordTrafficSample({ fallback: false, error: false, latencyMs: totalLatency });
-        persistGatewayState(gatewayState);
-        broadcastState();
+        persistHotPathMetrics();
+        broadcastDelta(logEntry);
 
         const responseBody =
           protocol === 'anthropic'
@@ -2104,6 +2945,16 @@ export async function createGatewayServer(
           });
           return;
         }
+        if (stream && protocol === 'anthropic') {
+          sendAnthropicSseCompletion(res, {
+            requestId: gatewayRequestId,
+            model: cached.model,
+            content: cached.content,
+            promptTokens: cached.promptTokens,
+            completionTokens: cached.completionTokens,
+          });
+          return;
+        }
         res.json(responseBody);
         return;
       }
@@ -2141,8 +2992,13 @@ export async function createGatewayServer(
           message: unsupportedCapabilityReason,
           type: 'invalid_request_error',
           code: 'unsupported_capability',
+          request_id: appRequestId,
         },
-        x_litegate: { request_id: requestId, requested_alias: resolvedAlias },
+        x_litegate: {
+          request_id: appRequestId,
+          gateway_request_id: gatewayRequestId,
+          requested_alias: resolvedAlias,
+        },
       });
       return;
     }
@@ -2156,20 +3012,21 @@ export async function createGatewayServer(
       reason: s.skippedReason,
     }));
 
-    activeConnections.set(requestId, {
-      id: requestId,
+    activeConnections.set(gatewayRequestId, {
+      id: gatewayRequestId,
       startedAt: startMs,
       virtualKeyName: virtualKey.name,
       requestedAlias: resolvedAlias,
       currentProvider: eligible[0]?.provider.name ?? 'None',
       mode: 'live',
     });
-    broadcastState();
+    broadcastDelta();
 
     // Wire client cancellation -> upstream AbortController
     const requestAbortController = new AbortController();
     let clientCancelled = false;
     let upstreamDispatched = false;
+    let finalLogEntry: RequestLogEntry | undefined;
     const onClientAbort = () => {
       if (clientCancelled) return;
       clientCancelled = true;
@@ -2202,10 +3059,10 @@ export async function createGatewayServer(
         const providerIdx = gatewayState.providers.findIndex((p) => p.id === candidate.provider.id);
         if (providerIdx < 0) continue;
 
-        const conn = activeConnections.get(requestId);
+        const conn = activeConnections.get(gatewayRequestId);
         if (conn) {
           conn.currentProvider = candidate.provider.name;
-          broadcastState();
+          broadcastDelta();
         }
 
         if (candidate.provider.simulatedOutage) {
@@ -2245,24 +3102,52 @@ export async function createGatewayServer(
           upstreamDispatched = true;
 
           try {
-            // Real OpenAI SSE streaming passthrough (preserves UTF-8, tool_calls deltas, usage, backpressure, cancellation)
-            if (stream && protocol === 'openai' && candidate.provider.protocol === 'openai-compatible') {
-              const streamRes = await streamOpenAICompatibleWithRotation({
-                res,
-                requestId: appRequestId,
-                gatewayRequestId,
-                provider: candidate.provider,
-                upstreamModel: candidate.target.upstreamModel,
-                messages: upstreamMessages,
-                timeoutMs: remainingMs,
-                maxTokens: effectiveMaxTokens,
-                temperature,
-                tools,
-                toolChoice,
-                responseFormat,
-                signal: requestAbortController.signal,
-                startMs,
-              });
+            // Real SSE streaming passthrough (OpenAI-compatible AND Google Gemini SDK, for OpenAI + Anthropic protocols)
+            if (
+              stream &&
+              (protocol === 'openai' || protocol === 'anthropic') &&
+              (candidate.provider.protocol === 'openai-compatible' ||
+                candidate.provider.protocol === 'gemini-sdk')
+            ) {
+              const streamRes =
+                candidate.provider.protocol === 'gemini-sdk'
+                  ? {
+                      ...(await streamToGemini({
+                        res,
+                        requestId: appRequestId,
+                        gatewayRequestId,
+                        provider: candidate.provider,
+                        upstreamModel: candidate.target.upstreamModel,
+                        messages: workingMessages,
+                        timeoutMs: remainingMs,
+                        maxTokens: effectiveMaxTokens,
+                        temperature,
+                        tools,
+                        toolChoice,
+                        responseFormat,
+                        signal: requestAbortController.signal,
+                        startMs,
+                        protocol,
+                      })),
+                      keySource: 'Env: GEMINI_API_KEY',
+                    }
+                  : await streamOpenAICompatibleWithRotation({
+                      res,
+                      requestId: appRequestId,
+                      gatewayRequestId,
+                      provider: candidate.provider,
+                      upstreamModel: candidate.target.upstreamModel,
+                      messages: upstreamMessages,
+                      timeoutMs: remainingMs,
+                      maxTokens: effectiveMaxTokens,
+                      temperature,
+                      tools,
+                      toolChoice,
+                      responseFormat,
+                      signal: requestAbortController.signal,
+                      startMs,
+                      protocol,
+                    });
 
               const hopLatency = Date.now() - hopStart;
               const totalLatency = Date.now() - startMs;
@@ -2294,6 +3179,8 @@ export async function createGatewayServer(
               );
               gatewayState.totalTokensCompressed += tokensSavedByCompression;
 
+              const settledAt = Date.now();
+              syncVirtualKeyBudgetRollover(virtualKey, settledAt);
               virtualKey.totalRequests += 1;
               virtualKey.totalTokens += totalTokens;
               virtualKey.totalCostUsd = Number((virtualKey.totalCostUsd + costUsd).toFixed(6));
@@ -2302,7 +3189,7 @@ export async function createGatewayServer(
               virtualKey.estimatedSavedUsd = Number(
                 (virtualKey.estimatedSavedUsd + savedUsd).toFixed(6),
               );
-              virtualKey.lastUsedAt = Date.now();
+              virtualKey.lastUsedAt = settledAt;
               releaseReservation({ actualTokens: totalTokens, actualCostUsd: costUsd, succeeded: true });
 
               const logEntry: RequestLogEntry = {
@@ -2310,7 +3197,7 @@ export async function createGatewayServer(
                 appRequestId,
                 gatewayRequestId,
                 ...(streamRes.upstreamRequestId ? { upstreamRequestId: streamRes.upstreamRequestId } : {}),
-                timestamp: Date.now(),
+                timestamp: settledAt,
                 virtualKeyId: virtualKey.id,
                 virtualKeyName: virtualKey.name,
                 appId: virtualKey.appId,
@@ -2343,9 +3230,11 @@ export async function createGatewayServer(
                 ...(shouldLogPrompts ? { responsePreview: truncatePreview(streamRes.content) } : {}),
                 hops,
               };
+              finalLogEntry = logEntry;
               appendLog(logEntry);
               recordTrafficSample({ fallback: failedAttempts > 0, error: false, latencyMs: totalLatency });
-              persistGatewayState(gatewayState);
+              persistHotPathMetrics();
+              maybeDispatchAlertWebhooks();
               return;
             }
 
@@ -2360,15 +3249,23 @@ export async function createGatewayServer(
             let keySource = 'Server Env';
 
             if (candidate.provider.protocol === 'gemini-sdk') {
-              const gemRes = await dispatchToGemini(
-                candidate.target.upstreamModel,
-                workingMessages,
-                remainingMs,
-              );
+              const gemRes = await dispatchToGemini({
+                upstreamModel: candidate.target.upstreamModel,
+                messages: workingMessages,
+                timeoutMs: remainingMs,
+                maxTokens: effectiveMaxTokens,
+                temperature,
+                tools,
+                toolChoice,
+                responseFormat,
+                signal: requestAbortController.signal,
+              });
               content = gemRes.content;
+              toolCalls = gemRes.toolCalls;
+              finishReason = gemRes.finishReason;
               promptTokens = gemRes.promptTokens;
               completionTokens = gemRes.completionTokens;
-              usageReportedByProvider = true;
+              usageReportedByProvider = gemRes.usageReportedByProvider;
               keySource = 'Env: GEMINI_API_KEY';
             } else {
               const oaiRes = await dispatchToOpenAICompatibleWithRotation({
@@ -2425,6 +3322,8 @@ export async function createGatewayServer(
             );
             gatewayState.totalTokensCompressed += tokensSavedByCompression;
 
+            const settledAt = Date.now();
+            syncVirtualKeyBudgetRollover(virtualKey, settledAt);
             virtualKey.totalRequests += 1;
             virtualKey.totalTokens += totalTokens;
             virtualKey.totalCostUsd = Number((virtualKey.totalCostUsd + costUsd).toFixed(6));
@@ -2433,7 +3332,7 @@ export async function createGatewayServer(
             virtualKey.estimatedSavedUsd = Number(
               (virtualKey.estimatedSavedUsd + savedUsd).toFixed(6),
             );
-            virtualKey.lastUsedAt = Date.now();
+            virtualKey.lastUsedAt = settledAt;
             releaseReservation({
               actualTokens: totalTokens,
               actualCostUsd: costUsd,
@@ -2511,13 +3410,15 @@ export async function createGatewayServer(
               hops,
             };
 
+            finalLogEntry = logEntry;
             appendLog(logEntry);
             recordTrafficSample({
               fallback: failedAttempts > 0,
               error: false,
               latencyMs: totalLatency,
             });
-            persistGatewayState(gatewayState);
+            persistHotPathMetrics();
+            maybeDispatchAlertWebhooks();
 
             const responseBody =
               protocol === 'anthropic'
@@ -2554,9 +3455,10 @@ export async function createGatewayServer(
                   };
 
             if (gatewayState.router.enableIdempotency && scopedIdemKey && !stream) {
-              idempotencyCache.set(scopedIdemKey, {
+              setIdempotencyCache(scopedIdemKey, {
                 status: 200,
                 body: responseBody,
+                payloadHash: idemPayloadHash,
                 expiresAt: Date.now() + 300_000,
               });
             }
@@ -2576,6 +3478,16 @@ export async function createGatewayServer(
                 promptTokens,
                 completionTokens,
                 xLitegate,
+              });
+              return;
+            }
+            if (stream && protocol === 'anthropic') {
+              sendAnthropicSseCompletion(res, {
+                requestId: gatewayRequestId,
+                model: candidate.target.upstreamModel,
+                content: content ?? '',
+                promptTokens,
+                completionTokens,
               });
               return;
             }
@@ -2698,10 +3610,12 @@ export async function createGatewayServer(
           cancelled: true,
           residualBillingPossible: upstreamDispatched,
           hops,
+          errorCode: 'client_cancelled',
           errorMessage: 'Client disconnected; cancellation propagated upstream.',
         };
+        finalLogEntry = cancelLog;
         appendLog(cancelLog);
-        persistGatewayState(gatewayState);
+        persistHotPathMetrics();
         if (!res.writableEnded) {
           try {
             res.end();
@@ -2712,10 +3626,23 @@ export async function createGatewayServer(
         return;
       }
 
-      const finalStatus =
-        lastTerminalStatus === 400 || lastTerminalStatus === 404 || lastTerminalStatus === 422
-          ? lastTerminalStatus
-          : 503;
+      const finalStatus = partialStreamFailed
+        ? 502
+        : lastTerminalStatus === 504
+          ? 504
+          : lastTerminalStatus === 400 || lastTerminalStatus === 404 || lastTerminalStatus === 422
+            ? lastTerminalStatus
+            : 503;
+
+      const finalErrorCode = partialStreamFailed
+        ? 'upstream_stream_error'
+        : finalStatus === 504
+          ? 'upstream_timeout'
+          : finalStatus === 400 || finalStatus === 422
+            ? 'validation_failed'
+            : finalStatus === 404
+              ? 'not_found'
+              : 'upstream_exhausted';
 
       const failLog: RequestLogEntry = {
         id: gatewayRequestId,
@@ -2751,6 +3678,7 @@ export async function createGatewayServer(
         routingReason,
         ...(capturedPrompt ? { promptMessages: capturedPrompt } : {}),
         hops,
+        errorCode: finalErrorCode,
         errorMessage: scrubText(
           lastTerminalError ||
             (hops.length === 0
@@ -2759,15 +3687,24 @@ export async function createGatewayServer(
           reqSecrets,
         ),
       };
+      finalLogEntry = failLog;
       appendLog(failLog);
       recordTrafficSample({ fallback: failedAttempts > 0, error: true, latencyMs: totalLatency });
-      persistGatewayState(gatewayState);
+      persistHotPathMetrics();
+      maybeDispatchAlertWebhooks();
 
       if (!res.headersSent && !res.writableEnded) {
         res.status(finalStatus).json({
           error: {
             message: scrubText(failLog.errorMessage || 'Upstream exhausted', reqSecrets),
-            type: finalStatus === 400 ? 'invalid_request_error' : 'upstream_exhausted',
+            type:
+              finalStatus === 400 || finalStatus === 422
+                ? 'invalid_request_error'
+                : finalStatus === 504
+                  ? 'upstream_timeout'
+                  : 'upstream_exhausted',
+            code: finalErrorCode,
+            request_id: appRequestId,
           },
           x_litegate: {
             request_id: appRequestId,
@@ -2784,8 +3721,8 @@ export async function createGatewayServer(
       req.off('aborted', onClientAbort);
       res.off('close', onResClose);
       releaseReservation({ actualTokens: 0, actualCostUsd: 0, succeeded: false });
-      activeConnections.delete(requestId);
-      broadcastState();
+      activeConnections.delete(gatewayRequestId);
+      broadcastDelta(finalLogEntry);
     }
   }
 
@@ -2824,10 +3761,24 @@ export async function createGatewayServer(
     targetApp: express.Express,
     listenerRole: 'main' | 'external-proxy',
   ): void {
+    targetApp.get('/api/health', (_req: Request, res: Response) => {
+      res.status(isDraining ? 503 : 200).json({
+        status: isDraining ? 'draining' : 'ok',
+        service: 'literouter',
+        version: '1.0.0',
+        contractVersion: ECOSYSTEM_CONTRACT_VERSION,
+        role: listenerRole,
+        adminAuthRequired: requireAdminAuth,
+        inferenceDisabledOnAdminPort: disableInferenceOnAdminPort,
+        uptimeSec: Math.floor((Date.now() - startTime) / 1000),
+      });
+    });
+
     targetApp.get('/health/live', (_req: Request, res: Response) => {
       res.status(200).json({
         status: 'live',
         service: 'literoute-gateway',
+        contractVersion: ECOSYSTEM_CONTRACT_VERSION,
         role: listenerRole,
         uptimeSec: Math.floor((Date.now() - startTime) / 1000),
       });
@@ -2850,6 +3801,7 @@ export async function createGatewayServer(
       res.status(ready ? 200 : 503).json({
         status: ready ? 'ready' : isDraining ? 'draining' : 'not_ready',
         service: 'literoute-gateway',
+        contractVersion: ECOSYSTEM_CONTRACT_VERSION,
         role: listenerRole,
         checks: {
           notDraining,
@@ -2863,7 +3815,9 @@ export async function createGatewayServer(
     targetApp.get('/health', (_req: Request, res: Response) => {
       res.status(isDraining ? 503 : 200).json({
         status: isDraining ? 'draining' : 'ok',
-        service: 'litegate-gateway',
+        service: 'literouter',
+        version: '1.0.0',
+        contractVersion: ECOSYSTEM_CONTRACT_VERSION,
         role: listenerRole,
         port: listenerRole === 'external-proxy' ? proxyListenerStatus.port : actualMainPort,
         proxyPort: proxyListenerStatus.enabled ? proxyListenerStatus.port : null,
@@ -2880,10 +3834,15 @@ export async function createGatewayServer(
     targetApp: express.Express,
     listenerRole: 'main' | 'external-proxy',
   ): void {
-    targetApp.use(['/v1', '/health'], proxyCorsMiddleware);
+    targetApp.use(['/v1', '/health', '/api/health'], proxyCorsMiddleware);
     mountHealthRoutes(targetApp, listenerRole);
 
     targetApp.get('/v1/models', (req: Request, res: Response) => {
+      const callerReqId =
+        typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+          ? req.headers['x-request-id'].trim().slice(0, 64)
+          : `gw_${crypto.randomBytes(6).toString('hex')}`;
+      res.setHeader('X-Request-Id', callerReqId);
       const authResult = authenticateInferenceKey(req);
       if (!authResult.ok) {
         res.status(authResult.status).json({
@@ -2891,6 +3850,7 @@ export async function createGatewayServer(
             message: authResult.message,
             type: 'authentication_error',
             code: authResult.code,
+            request_id: callerReqId,
           },
         });
         return;
@@ -2927,8 +3887,9 @@ export async function createGatewayServer(
     targetApp.post('/v1/chat/completions', async (req: Request, res: Response) => {
       const body = req.body as {
         model?: string;
-        messages?: Array<{ role?: string; content?: string | null; [key: string]: unknown }>;
+        messages?: Array<{ role?: string; content?: string | null | unknown[]; [key: string]: unknown }>;
         max_tokens?: number;
+        max_completion_tokens?: number;
         temperature?: number;
         stream?: boolean;
         tools?: unknown[];
@@ -2940,10 +3901,72 @@ export async function createGatewayServer(
       const rawMessages = Array.isArray(body.messages)
         ? body.messages.filter((m) => Boolean(m && typeof m.role === 'string'))
         : [];
-      const messages: GatewayChatMessage[] = rawMessages.map((m) => ({
-        role: m.role as string,
-        content: typeof m.content === 'string' ? m.content : '',
-      }));
+
+      const messages: GatewayChatMessage[] = [];
+      const normalizedRawMessages: Array<Record<string, unknown>> = [];
+      for (const m of rawMessages) {
+        if (typeof m.content === 'string') {
+          messages.push({ role: m.role as string, content: m.content });
+          normalizedRawMessages.push(m);
+        } else if (m.content === null || m.content === undefined) {
+          messages.push({ role: m.role as string, content: '' });
+          normalizedRawMessages.push(m);
+        } else if (Array.isArray(m.content)) {
+          const textParts: string[] = [];
+          for (const part of m.content) {
+            if (
+              part &&
+              typeof part === 'object' &&
+              (part as { type?: unknown }).type === 'text' &&
+              typeof (part as { text?: unknown }).text === 'string'
+            ) {
+              textParts.push((part as { text: string }).text);
+            } else {
+              const badType =
+                part && typeof part === 'object' && typeof (part as { type?: unknown }).type === 'string'
+                  ? (part as { type: string }).type
+                  : typeof part;
+              const callerReqId =
+                typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+                  ? req.headers['x-request-id'].trim().slice(0, 64)
+                  : `gw_${crypto.randomBytes(6).toString('hex')}`;
+              res.setHeader('X-Request-Id', callerReqId);
+              res.status(400).json({
+                error: {
+                  message: `Multimodal content part type '${badType}' is not supported. Only text content parts are accepted.`,
+                  type: 'invalid_request_error',
+                  code: 'unsupported_content',
+                  request_id: callerReqId,
+                },
+              });
+              return;
+            }
+          }
+          const joined = textParts.join('\n');
+          messages.push({ role: m.role as string, content: joined });
+          normalizedRawMessages.push({ ...m, content: joined });
+        } else {
+          const callerReqId =
+            typeof req.headers['x-request-id'] === 'string' && req.headers['x-request-id'].trim()
+              ? req.headers['x-request-id'].trim().slice(0, 64)
+              : `gw_${crypto.randomBytes(6).toString('hex')}`;
+          res.setHeader('X-Request-Id', callerReqId);
+          res.status(400).json({
+            error: {
+              message: `Unsupported message content format (${typeof m.content}). Only string or text-only content arrays are accepted.`,
+              type: 'invalid_request_error',
+              code: 'unsupported_content',
+              request_id: callerReqId,
+            },
+          });
+          return;
+        }
+      }
+
+      const effectiveReqMaxTokens =
+        typeof body.max_completion_tokens === 'number'
+          ? body.max_completion_tokens
+          : body.max_tokens;
 
       await executeUnifiedCompletion({
         req,
@@ -2951,8 +3974,8 @@ export async function createGatewayServer(
         protocol: 'openai',
         requestedModel,
         messages,
-        rawMessages,
-        maxTokens: body.max_tokens,
+        rawMessages: normalizedRawMessages,
+        maxTokens: effectiveReqMaxTokens,
         temperature: body.temperature,
         stream: body.stream === true,
         tools: body.tools,
@@ -2972,7 +3995,7 @@ export async function createGatewayServer(
         messages: translated.messages,
         maxTokens: translated.maxTokens,
         temperature: translated.temperature,
-        stream: false,
+        stream: rawBody.stream === true,
       });
     });
   }
@@ -3100,6 +4123,18 @@ export async function createGatewayServer(
   } else {
     mountInferenceRoutes(app, 'main');
   }
+
+  // Protect Prometheus metrics endpoint with admin auth when enabled
+  app.get('/metrics', adminAuthMiddleware, (_req: Request, res: Response) => {
+    const body = renderPrometheusMetrics({
+      logs: gatewayState.logs,
+      providers: gatewayState.providers,
+      activeConnectionsCount: activeConnections.size,
+      errorCodeCounts: earlyErrorCodeCounts,
+    });
+    res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+    res.end(body);
+  });
 
   // Protect ALL admin routes (/api/gateway/*) when requireAdminAuth or adminToken is configured
   app.use('/api/gateway', adminAuthMiddleware);
@@ -3347,14 +4382,16 @@ export async function createGatewayServer(
       winner.provider,
     );
     gatewayState.totalTokensCompressed += tokensSavedByCompression;
+    const dryNow = Date.now();
+    syncVirtualKeyBudgetRollover(virtualKey, dryNow);
     virtualKey.totalRequests += 1;
     virtualKey.totalTokens += totalTokens;
     virtualKey.totalCostUsd = Number((virtualKey.totalCostUsd + costUsd).toFixed(6));
     virtualKey.dailyCostUsd = Number((virtualKey.dailyCostUsd + costUsd).toFixed(6));
     virtualKey.monthlyCostUsd = Number((virtualKey.monthlyCostUsd + costUsd).toFixed(6));
     virtualKey.estimatedSavedUsd = Number((virtualKey.estimatedSavedUsd + savedUsd).toFixed(6));
-    virtualKey.lastUsedAt = Date.now();
-    virtualKey.recentWindow.push({ timestamp: Date.now(), tokens: totalTokens });
+    virtualKey.lastUsedAt = dryNow;
+    virtualKey.recentWindow.push({ timestamp: dryNow, tokens: totalTokens });
 
     const logEntry: RequestLogEntry = {
       id: requestId,
@@ -3447,6 +4484,43 @@ export async function createGatewayServer(
     });
   });
 
+  app.post('/api/gateway/alerts/test-webhook', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { webhookUrl?: string; format?: AlertWebhookFormat };
+    const targetUrl =
+      typeof body.webhookUrl === 'string' && body.webhookUrl.trim()
+        ? body.webhookUrl.trim()
+        : gatewayState.router.alertWebhookUrl?.trim() || '';
+    const format: AlertWebhookFormat =
+      body.format === 'slack' || body.format === 'discord' || body.format === 'generic'
+        ? body.format
+        : gatewayState.router.alertWebhookFormat || 'generic';
+    if (!targetUrl) {
+      res.status(400).json({ error: 'Configure alertWebhookUrl before sending a test webhook.' });
+      return;
+    }
+    const result = await alertDispatcher.dispatch({
+      webhookUrl: targetUrl,
+      format,
+      force: true,
+      alerts: [
+        {
+          code: 'upstream_degradation',
+          severity: 'warning',
+          subject: 'webhook-test',
+          message: 'Synthetic Literouter test alert verifying webhook connectivity and formatting.',
+          timestamp: Date.now(),
+          value: 1,
+          threshold: 1,
+        },
+      ],
+    });
+    recordAuditEvent({
+      action: 'alerts.test_webhook',
+      detail: `Dispatched synthetic test alert (format=${format}, dispatched=${result.dispatched})`,
+    });
+    res.status(result.dispatched ? 200 : 502).json({ ok: result.dispatched, result });
+  });
+
   app.get('/api/gateway/audit', (_req: Request, res: Response) => {
     res.json({
       serverTime: Date.now(),
@@ -3477,6 +4551,7 @@ export async function createGatewayServer(
       }
     }
 
+    sqliteStore.replaceLogs(gatewayState.logs);
     recordAuditEvent({
       action: 'logs.purge',
       detail: `Purged logs (mode=${mode}, affected=${affected})`,
@@ -3620,7 +4695,7 @@ export async function createGatewayServer(
     res.json(buildOverviewResponse());
   });
 
-  app.post('/api/gateway/providers', (req: Request, res: Response) => {
+  app.post('/api/gateway/providers', async (req: Request, res: Response) => {
     if (lockUpstreamCatalog) {
       res.status(403).json({
         error:
@@ -3654,7 +4729,9 @@ export async function createGatewayServer(
       res.status(400).json({ error: 'Provider name must be at least 2 characters.' });
       return;
     }
-    const urlValidation = validateProviderUrl(baseUrl);
+    const urlValidation = await validateProviderUrlWithDns(baseUrl, {
+      lookup: options.dnsLookup,
+    });
     if (!urlValidation.valid) {
       res.status(400).json({ error: urlValidation.reason });
       return;
@@ -3844,6 +4921,41 @@ export async function createGatewayServer(
     }
     if (typeof body.logRawPrompts === 'boolean') {
       next.logRawPrompts = body.logRawPrompts;
+    }
+    if (typeof body.alertWebhookUrl === 'string') {
+      const trimmedUrl = body.alertWebhookUrl.trim();
+      if (!trimmedUrl) {
+        next.alertWebhookUrl = '';
+      } else {
+        if (!allowFakeLocalhostProviders) {
+          const check = await validateProviderUrlWithDns(trimmedUrl, {
+            lookup: options.dnsLookup,
+          });
+          if (!check.valid) {
+            res.status(400).json({ error: `Invalid alertWebhookUrl: ${check.reason}` });
+            return;
+          }
+        } else {
+          try {
+            const parsed = new URL(trimmedUrl);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              res.status(400).json({ error: 'alertWebhookUrl must use http:// or https://' });
+              return;
+            }
+          } catch {
+            res.status(400).json({ error: 'Invalid alertWebhookUrl.' });
+            return;
+          }
+        }
+        next.alertWebhookUrl = trimmedUrl;
+      }
+    }
+    if (
+      body.alertWebhookFormat === 'generic' ||
+      body.alertWebhookFormat === 'slack' ||
+      body.alertWebhookFormat === 'discord'
+    ) {
+      next.alertWebhookFormat = body.alertWebhookFormat;
     }
 
     gatewayState.router = next;
@@ -4247,6 +5359,16 @@ export async function createGatewayServer(
     });
   });
 
+  app.get('/api/gateway/export/litellm.yaml', (_req: Request, res: Response) => {
+    const yaml = generateLitellmYaml(
+      gatewayState.providers,
+      gatewayState.modelGroups,
+      gatewayState.router,
+    );
+    res.setHeader('Content-Type', 'text/yaml; charset=utf-8');
+    res.send(yaml);
+  });
+
   let viteServer: { close: () => Promise<void> } | null = null;
   if (mountFrontend) {
     if (process.env.NODE_ENV !== 'production') {
@@ -4333,7 +5455,10 @@ export async function createGatewayServer(
       viteServer = null;
     }
 
+    secretVault.flush();
     persistGatewayState(gatewayState);
+    persistHotPathMetrics();
+    sqliteStore.close();
   }
 
   function registerTestProvider(reg: TestProviderRegistration): void {

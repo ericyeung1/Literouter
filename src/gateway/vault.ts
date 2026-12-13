@@ -63,35 +63,87 @@ export function decryptValue(
  * Server-side AES-256-GCM encrypted credential vault supporting multi-key rotation per provider.
  * Plaintext keys never leave the server process and are never written unencrypted to disk.
  */
+const VAULT_KDF_SALT = 'literoute-vault-scrypt-v1';
+
 export class ProviderSecretVault {
   private readonly vaultPath: string;
   private readonly masterKey: Buffer;
+  private readonly legacySha256Key: Buffer | null;
   private data: VaultDiskSchema;
   private rotationCursors = new Map<string, number>();
+  private cachedPlaintexts = new Map<string, Map<string, string>>();
+  private dirtyPersistTimer: ReturnType<typeof setTimeout> | null = null;
+  private dirty = false;
 
   constructor(dataDir: string, envVaultKey?: string) {
     if (!fs.existsSync(dataDir)) {
-      fs.mkdirSync(dataDir, { recursive: true });
+      fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    } else {
+      try {
+        fs.chmodSync(dataDir, 0o700);
+      } catch {
+        // Ignore on platforms where chmod is unsupported
+      }
     }
     this.vaultPath = path.resolve(dataDir, 'provider-vault.enc.json');
-    this.masterKey = this.resolveMasterKey(dataDir, envVaultKey);
+    const resolved = this.resolveMasterKey(dataDir, envVaultKey);
+    this.masterKey = resolved.primary;
+    this.legacySha256Key = resolved.legacy;
     this.data = this.loadFromDisk();
+    this.hydratePlaintextCache();
   }
 
-  private resolveMasterKey(dataDir: string, envVaultKey?: string): Buffer {
+  private resolveMasterKey(
+    dataDir: string,
+    envVaultKey?: string,
+  ): { primary: Buffer; legacy: Buffer | null } {
     if (envVaultKey && envVaultKey.trim().length > 0) {
-      return crypto.createHash('sha256').update(envVaultKey.trim()).digest();
+      const trimmed = envVaultKey.trim();
+      const primary = crypto.scryptSync(trimmed, VAULT_KDF_SALT, 32, { N: 16384, r: 8, p: 1 });
+      const legacy = crypto.createHash('sha256').update(trimmed).digest();
+      return { primary, legacy };
     }
     const keyFile = path.resolve(dataDir, '.vault.key');
     if (fs.existsSync(keyFile)) {
       const hex = fs.readFileSync(keyFile, 'utf8').trim();
       if (/^[0-9a-f]{64}$/i.test(hex)) {
-        return Buffer.from(hex, 'hex');
+        return { primary: Buffer.from(hex, 'hex'), legacy: null };
       }
     }
     const generated = crypto.randomBytes(32);
     fs.writeFileSync(keyFile, generated.toString('hex'), { mode: 0o600 });
-    return generated;
+    return { primary: generated, legacy: null };
+  }
+
+  private decryptEntry(entry: EncryptedSecretEntry): string | null {
+    try {
+      return decryptValue(entry, this.masterKey);
+    } catch {
+      if (this.legacySha256Key) {
+        try {
+          return decryptValue(entry, this.legacySha256Key);
+        } catch {
+          return null;
+        }
+      }
+      return null;
+    }
+  }
+
+  private hydratePlaintextCache(): void {
+    this.cachedPlaintexts.clear();
+    for (const [providerId, entries] of Object.entries(this.data.providers)) {
+      const providerMap = new Map<string, string>();
+      for (const entry of entries) {
+        const plain = this.decryptEntry(entry);
+        if (plain) {
+          providerMap.set(entry.id, plain);
+        }
+      }
+      if (providerMap.size > 0) {
+        this.cachedPlaintexts.set(providerId, providerMap);
+      }
+    }
   }
 
   private loadFromDisk(): VaultDiskSchema {
@@ -108,10 +160,58 @@ export class ProviderSecretVault {
     return { version: 1, providers: {} };
   }
 
-  private persist(): void {
+  private persistSync(): void {
+    this.dirty = false;
+    if (this.dirtyPersistTimer) {
+      clearTimeout(this.dirtyPersistTimer);
+      this.dirtyPersistTimer = null;
+    }
     const tmp = `${this.vaultPath}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, this.vaultPath);
+  }
+
+  private scheduleAsyncPersist(): void {
+    this.dirty = true;
+    if (this.dirtyPersistTimer) return;
+    this.dirtyPersistTimer = setTimeout(() => {
+      this.dirtyPersistTimer = null;
+      if (!this.dirty) return;
+      this.dirty = false;
+      const tmp = `${this.vaultPath}.tmp`;
+      const payload = JSON.stringify(this.data, null, 2);
+      void fs.promises
+        .writeFile(tmp, payload, { mode: 0o600 })
+        .then(() => fs.promises.rename(tmp, this.vaultPath))
+        .catch(() => {
+          // Best-effort counter flush
+        });
+    }, 500);
+    if (typeof this.dirtyPersistTimer.unref === 'function') {
+      this.dirtyPersistTimer.unref();
+    }
+  }
+
+  public flush(): void {
+    if (this.dirty) {
+      this.persistSync();
+    }
+  }
+
+  /**
+   * Read-only cached plaintext secrets for log/error redaction.
+   * Does NOT mutate rotation cursors or re-run AES-256-GCM decryption on hot paths.
+   */
+  public getCachedPlaintextSecrets(): string[] {
+    const out: string[] = [];
+    for (const providerMap of this.cachedPlaintexts.values()) {
+      for (const secret of providerMap.values()) {
+        if (secret && secret.length >= 6) {
+          out.push(secret);
+        }
+      }
+    }
+    return out;
   }
 
   public listMeta(providerId: string): VaultSecretMeta[] {
@@ -147,7 +247,11 @@ export class ProviderSecretVault {
       this.data.providers[providerId] = [];
     }
     this.data.providers[providerId].push(entry);
-    this.persist();
+    if (!this.cachedPlaintexts.has(providerId)) {
+      this.cachedPlaintexts.set(providerId, new Map());
+    }
+    this.cachedPlaintexts.get(providerId)!.set(entry.id, trimmedSecret);
+    this.persistSync();
 
     return {
       id: entry.id,
@@ -165,7 +269,8 @@ export class ProviderSecretVault {
     const idx = list.findIndex((e) => e.id === secretId);
     if (idx < 0) return false;
     list.splice(idx, 1);
-    this.persist();
+    this.cachedPlaintexts.get(providerId)?.delete(secretId);
+    this.persistSync();
     return true;
   }
 
@@ -191,16 +296,16 @@ export class ProviderSecretVault {
       return aCooling - bCooling;
     });
 
+    const cachedProvider = this.cachedPlaintexts.get(providerId);
     const out: Array<{ id: string; label: string; secret: string }> = [];
     for (const entry of rotated) {
-      try {
+      const secret = cachedProvider?.get(entry.id) ?? this.decryptEntry(entry);
+      if (secret) {
         out.push({
           id: entry.id,
           label: entry.label,
-          secret: decryptValue(entry, this.masterKey),
+          secret,
         });
-      } catch {
-        // Skip entry if master key changed and cannot decrypt
       }
     }
     return out;
@@ -215,6 +320,6 @@ export class ProviderSecretVault {
     if (rateLimited) {
       entry.lastRateLimitedAt = Date.now();
     }
-    this.persist();
+    this.scheduleAsyncPersist();
   }
 }

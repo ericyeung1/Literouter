@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 /**
  * Repeatable, secret-safe CLI procedure for issuing separate non-admin inference keys
@@ -32,8 +33,8 @@ export const STANDARD_APP_KEY_SPECS: AppKeySpec[] = [
     team: 'Terminal',
     appId: 'terminal',
     environment: 'staging',
-    allowedAliases: ['terminal-assistant'],
-    maxOutputTokens: 2048,
+    allowedAliases: ['terminal-assistant', 'terminal-fast', 'terminal-deep'],
+    maxOutputTokens: 4096,
     maxConcurrentRequests: 6,
     rpmLimit: 30,
     tpmLimit: 120_000,
@@ -48,8 +49,8 @@ export const STANDARD_APP_KEY_SPECS: AppKeySpec[] = [
     team: 'Terminal',
     appId: 'terminal',
     environment: 'production',
-    allowedAliases: ['terminal-assistant'],
-    maxOutputTokens: 4096,
+    allowedAliases: ['terminal-assistant', 'terminal-fast', 'terminal-deep'],
+    maxOutputTokens: 8192,
     maxConcurrentRequests: 20,
     rpmLimit: 120,
     tpmLimit: 600_000,
@@ -64,7 +65,7 @@ export const STANDARD_APP_KEY_SPECS: AppKeySpec[] = [
     team: 'StratLab',
     appId: 'stratlab',
     environment: 'staging',
-    allowedAliases: ['research-assistant'],
+    allowedAliases: ['research-assistant', 'strategy-drafter', 'fast-research'],
     maxOutputTokens: 4096,
     maxConcurrentRequests: 6,
     rpmLimit: 30,
@@ -80,7 +81,7 @@ export const STANDARD_APP_KEY_SPECS: AppKeySpec[] = [
     team: 'StratLab',
     appId: 'stratlab',
     environment: 'production',
-    allowedAliases: ['research-assistant'],
+    allowedAliases: ['research-assistant', 'strategy-drafter', 'fast-research'],
     maxOutputTokens: 8192,
     maxConcurrentRequests: 16,
     rpmLimit: 100,
@@ -93,8 +94,33 @@ export const STANDARD_APP_KEY_SPECS: AppKeySpec[] = [
   },
 ];
 
+function printUsage(): void {
+  console.log(
+    [
+      'Literouter Scoped App Key Issuer (ECOSYSTEM_CONTRACTS v1.0.0)',
+      '',
+      'Usage:',
+      '  GATEWAY_ADMIN_TOKEN=<token> npx tsx scripts/issue-app-keys.ts --out <file.json> [--env staging|production]',
+      '',
+      'Options:',
+      '  --out <path>          Required output path (written with mode 0600, never printed to stdout)',
+      '  --env <environment>   Optional filter: staging | production',
+      '  -h, --help            Show this usage message and exit 0',
+      '',
+      'Environment:',
+      '  GATEWAY_ADMIN_URL     Admin base URL (default: http://127.0.0.1:18430)',
+      '  GATEWAY_ADMIN_TOKEN   Admin Bearer token',
+    ].join('\n'),
+  );
+}
+
 async function run(): Promise<void> {
   const args = process.argv.slice(2);
+  if (args.includes('--help') || args.includes('-h')) {
+    printUsage();
+    return;
+  }
+
   const outIdx = args.indexOf('--out');
   const outFile = outIdx >= 0 ? args[outIdx + 1] : '';
   const envFilterIdx = args.indexOf('--env');
@@ -108,9 +134,7 @@ async function run(): Promise<void> {
     process.exit(1);
   }
   if (!outFile) {
-    console.error(
-      'Usage: GATEWAY_ADMIN_TOKEN=<token> npx tsx scripts/issue-app-keys.ts --out <secure-0600-file.json> [--env staging|production]',
-    );
+    printUsage();
     process.exit(1);
   }
 
@@ -176,7 +200,11 @@ async function run(): Promise<void> {
   );
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+const isDirectEntry =
+  Boolean(process.argv[1]) &&
+  import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+
+if (isDirectEntry) {
   run().catch((err) => {
     console.error(err instanceof Error ? err.message : err);
     process.exit(1);

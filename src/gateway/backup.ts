@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { GatewaySqliteStore } from './db.ts';
 
 export interface GatewayBackupArtifact {
   schemaVersion: 1;
@@ -39,12 +40,28 @@ function computeFilesDigest(files: GatewayBackupArtifact['files']): string {
  */
 export function createGatewayBackup(dataDir: string, outFilePath: string): BackupSummary {
   const resolvedDir = path.resolve(dataDir);
+  const dbPath = path.join(resolvedDir, 'gateway.db');
   const storePath = path.join(resolvedDir, 'gateway-store.json');
-  if (!fs.existsSync(storePath)) {
+
+  let storeJson = '';
+  if (fs.existsSync(dbPath)) {
+    const db = new GatewaySqliteStore(resolvedDir);
+    try {
+      const exported = db.exportGatewayStateForBackup();
+      if (exported) {
+        storeJson = JSON.stringify(exported, null, 2);
+      }
+    } finally {
+      db.close();
+    }
+  }
+  if (!storeJson && fs.existsSync(storePath)) {
+    storeJson = fs.readFileSync(storePath, 'utf8');
+  }
+  if (!storeJson) {
     throw new Error(`Gateway store not found in ${resolvedDir}`);
   }
 
-  const storeJson = fs.readFileSync(storePath, 'utf8');
   const parsedStore = JSON.parse(storeJson) as {
     providers?: unknown[];
     modelGroups?: unknown[];
@@ -125,6 +142,14 @@ export function restoreGatewayBackup(backupFilePath: string, targetDataDir: stri
   const resolvedTarget = path.resolve(targetDataDir);
   if (!fs.existsSync(resolvedTarget)) {
     fs.mkdirSync(resolvedTarget, { recursive: true, mode: 0o700 });
+  }
+
+  // Remove any stale SQLite database files so next server boot imports the restored store cleanly
+  for (const sqliteFile of ['gateway.db', 'gateway.db-wal', 'gateway.db-shm']) {
+    const p = path.join(resolvedTarget, sqliteFile);
+    if (fs.existsSync(p)) {
+      fs.rmSync(p, { force: true });
+    }
   }
 
   const writeAtomic = (filename: string, content: string) => {

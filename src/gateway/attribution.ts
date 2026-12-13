@@ -14,6 +14,11 @@ export const UNTRUSTED_IDENTITY_HEADERS = [
   'x-client-user',
   'x-impersonate-user',
   'x-forwarded-email',
+  // Retired ecosystem headers (ECOSYSTEM_CONTRACTS.md §3)
+  'x-user-subject',
+  'x-app-id',
+  'x-terminal-user',
+  'x-terminal-client',
 ] as const;
 
 const SAFE_APP_USER_ID_RE = /^[a-zA-Z0-9._@-]{1,128}$/;

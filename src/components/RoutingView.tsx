@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, Play, Plus, Trash2, Upload } from 'lucide-react';
 import { DEMO_LOCAL_KEY } from '../gateway/catalog';
-import { classifyPromptIntent, parseContextWindowTokens } from '../gateway/engine';
+import { classifyPromptIntent, parseContextWindowTokens } from '../gateway/intent';
 import type {
   ModelAliasGroup,
   ProviderConfig,
@@ -22,6 +22,7 @@ interface RoutingViewProps {
   modelGroups: ModelAliasGroup[];
   virtualKeys: VirtualKeyRecord[];
   cacheEntryCount: number;
+  inferenceDisabledOnAdminPort?: boolean;
   onSaveRouter: (patch: Partial<RouterSettings>) => Promise<void>;
   onClearCache: () => Promise<void>;
   onUpdateModelGroup: (groupId: string, payload: Partial<ModelAliasGroup>) => Promise<void>;
@@ -76,6 +77,7 @@ export function RoutingView({
   modelGroups,
   virtualKeys,
   cacheEntryCount,
+  inferenceDisabledOnAdminPort = false,
   onSaveRouter,
   onClearCache,
   onUpdateModelGroup,
@@ -149,8 +151,8 @@ export function RoutingView({
   function handleAttachFile(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 6 * 1024 * 1024) {
-      setTestError('File exceeds 6 MB browser composer limit. Use /v1/chat/completions API directly for larger payloads up to 12 MB.');
+    if (file.size > 2 * 1024 * 1024) {
+      setTestError('File exceeds the 2 MB JSON request body limit enforced by the gateway.');
       e.target.value = '';
       return;
     }
@@ -387,8 +389,13 @@ export function RoutingView({
             </button>
             <button
               type="button"
-              disabled={runningMode !== null}
+              disabled={runningMode !== null || inferenceDisabledOnAdminPort}
               onClick={handleLiveCall}
+              title={
+                inferenceDisabledOnAdminPort
+                  ? 'Live /v1 inference is disabled on the admin port; send inference calls to the internal proxy port.'
+                  : undefined
+              }
               className="inline-flex h-10 items-center justify-center rounded-md border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-50 whitespace-nowrap dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               {runningMode === 'live' ? 'Calling…' : 'Send Live /v1 Call'}
@@ -396,13 +403,26 @@ export function RoutingView({
           </div>
         </div>
 
+        {inferenceDisabledOnAdminPort && (
+          <div
+            role="status"
+            data-testid="inference-disabled-banner"
+            className="mt-3 rounded-md border border-blue-500/40 bg-blue-500/10 px-3.5 py-2.5 text-xs text-blue-700 dark:text-blue-300"
+          >
+            Live <code className="font-mono">/v1/*</code> inference is isolated from the admin
+            surface (<code className="font-mono">DISABLE_INFERENCE_ON_ADMIN_PORT=true</code>). Use{' '}
+            <strong>Run Failover Dry-Run</strong> here, or send live inference calls to the
+            internal proxy port (<code className="font-mono">:{router.proxyPort}</code>).
+          </div>
+        )}
+
         <div className="mt-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label
               htmlFor="tester-prompt"
               className="text-xs font-medium text-slate-700 dark:text-slate-300"
             >
-              Large-Context Prompt Composer (Supports up to {(router.maxContextTokens / 1_000).toFixed(0)}k tok · 12 MB JSON)
+              Large-Context Prompt Composer (Supports up to {(router.maxContextTokens / 1_000).toFixed(0)}k tok · 2 MB JSON max)
             </label>
 
             <div className="flex flex-wrap items-center gap-1.5">
@@ -1041,6 +1061,15 @@ export function RoutingView({
                   className="h-4 w-4 accent-blue-600"
                 />
                 Deduplicate Idempotency-Key Retries
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={Boolean(draft.logRawPrompts)}
+                  onChange={(e) => setDraft({ ...draft, logRawPrompts: e.target.checked })}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                Log raw prompts at rest (off by default)
               </label>
             </div>
           </div>

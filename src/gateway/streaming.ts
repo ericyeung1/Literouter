@@ -6,27 +6,49 @@ export interface ParsedSseFrame {
   data?: string;
 }
 
+export const MAX_SSE_BUFFER_BYTES = 1024 * 1024; // 1 MB hard cap against memory exhaustion
+
 /**
  * Streaming SSE parser that decodes arbitrary UTF-8 byte boundaries losslessly via
- * `TextDecoder('utf-8', { stream: true })` and extracts complete SSE events separated by blank lines.
+ * `TextDecoder('utf-8', { stream: true })`, enforces a 1 MB buffer ceiling, and extracts
+ * complete SSE events separated by blank lines (handling CRLF split across chunks).
  */
 export class SseFrameParser {
   private readonly decoder = new TextDecoder('utf-8');
+  private readonly maxBufferBytes: number;
   private buffer = '';
+
+  constructor(maxBufferBytes = MAX_SSE_BUFFER_BYTES) {
+    this.maxBufferBytes = Math.max(4096, maxBufferBytes);
+  }
 
   push(chunk: Uint8Array): ParsedSseFrame[] {
     this.buffer += this.decoder.decode(chunk, { stream: true });
+    if (Buffer.byteLength(this.buffer, 'utf8') > this.maxBufferBytes) {
+      this.buffer = '';
+      throw Object.assign(
+        new Error(`SSE frame buffer exceeded maximum limit (${this.maxBufferBytes} bytes).`),
+        { statusCode: 502, code: 'upstream_stream_error' },
+      );
+    }
     return this.drainBuffer(false);
   }
 
   flush(): ParsedSseFrame[] {
     this.buffer += this.decoder.decode();
+    if (Buffer.byteLength(this.buffer, 'utf8') > this.maxBufferBytes) {
+      this.buffer = '';
+      throw Object.assign(
+        new Error(`SSE frame buffer exceeded maximum limit (${this.maxBufferBytes} bytes).`),
+        { statusCode: 502, code: 'upstream_stream_error' },
+      );
+    }
     return this.drainBuffer(true);
   }
 
   private drainBuffer(flushFinal: boolean): ParsedSseFrame[] {
     const frames: ParsedSseFrame[] = [];
-    // Normalize CRLF -> LF while preserving incomplete trailing \r
+    // Normalize CRLF -> LF on the accumulated buffer so \r at chunk end + \n at next chunk start combines cleanly
     if (this.buffer.includes('\r\n')) {
       this.buffer = this.buffer.replace(/\r\n/g, '\n');
     }
@@ -41,7 +63,7 @@ export class SseFrameParser {
     }
 
     if (flushFinal && this.buffer.trim().length > 0) {
-      const parsed = this.parseBlock(this.buffer);
+      const parsed = this.parseBlock(this.buffer.replace(/\r/g, ''));
       if (parsed) frames.push(parsed);
       this.buffer = '';
     }

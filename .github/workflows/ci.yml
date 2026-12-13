@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck / lint
+        run: npm run lint
+
+      - name: Run full gateway contract & unit tests
+        run: npm test
+
+      - name: Build production bundle
+        run: npm run build
+
+      - name: Verify zero external Google Fonts links in dist/index.html
+        run: |
+          if grep -qE "fonts\.googleapis\.com|fonts\.gstatic\.com" dist/index.html; then
+            echo "Found forbidden external Google Fonts reference in dist/index.html"
+            exit 1
+          fi

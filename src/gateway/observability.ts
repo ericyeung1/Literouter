@@ -1,3 +1,4 @@
+import { validateProviderUrlWithDns, type DnsLookupFn } from './engine.ts';
 import type {
   CostStatus,
   GatewayAlert,
@@ -5,7 +6,7 @@ import type {
   RequestLogEntry,
   UsageSource,
   VirtualKeyRecord,
-} from './types';
+} from './types.ts';
 
 export const PRICING_VERSION = '2026-12-v1';
 
@@ -139,6 +140,8 @@ export interface ObservabilityMetricsSummary {
   estimatedSpendUsd: number;
   missingUsageCount: number;
   byApp: Record<string, AppObservabilitySummary>;
+  byAlias: Record<string, AppObservabilitySummary>;
+  byUser: Record<string, AppObservabilitySummary>;
 }
 
 function percentile(sortedAsc: number[], p: number): number {
@@ -167,6 +170,44 @@ export function computeObservabilityMetrics(
   const latencies: number[] = [];
   const ttfts: number[] = [];
   const byApp: Record<string, AppObservabilitySummary> = {};
+  const byAlias: Record<string, AppObservabilitySummary> = {};
+  const byUser: Record<string, AppObservabilitySummary> = {};
+
+  const addToRollup = (
+    map: Record<string, AppObservabilitySummary>,
+    key: string,
+    isError: boolean,
+    isCancelled: boolean,
+    pTok: number,
+    cTok: number,
+    cost: number,
+    costStatus: CostStatus | undefined,
+  ) => {
+    if (!map[key]) {
+      map[key] = {
+        requests: 0,
+        errors: 0,
+        cancelled: 0,
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+        confirmedSpendUsd: 0,
+        estimatedSpendUsd: 0,
+      };
+    }
+    const bucket = map[key];
+    bucket.requests += 1;
+    if (isError) bucket.errors += 1;
+    if (isCancelled) bucket.cancelled += 1;
+    bucket.promptTokens += pTok;
+    bucket.completionTokens += cTok;
+    bucket.totalTokens += pTok + cTok;
+    if (costStatus === 'provider-confirmed') {
+      bucket.confirmedSpendUsd = Number((bucket.confirmedSpendUsd + cost).toFixed(6));
+    } else {
+      bucket.estimatedSpendUsd = Number((bucket.estimatedSpendUsd + cost).toFixed(6));
+    }
+  };
 
   for (const log of logs) {
     const isError = log.status === 'failed' || log.httpStatus >= 500;
@@ -199,30 +240,11 @@ export function computeObservabilityMetrics(
     }
 
     const appKey = log.appId || 'unscoped';
-    if (!byApp[appKey]) {
-      byApp[appKey] = {
-        requests: 0,
-        errors: 0,
-        cancelled: 0,
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-        confirmedSpendUsd: 0,
-        estimatedSpendUsd: 0,
-      };
-    }
-    const bucket = byApp[appKey];
-    bucket.requests += 1;
-    if (isError) bucket.errors += 1;
-    if (isCancelled) bucket.cancelled += 1;
-    bucket.promptTokens += pTok;
-    bucket.completionTokens += cTok;
-    bucket.totalTokens += pTok + cTok;
-    if (log.costStatus === 'provider-confirmed') {
-      bucket.confirmedSpendUsd = Number((bucket.confirmedSpendUsd + cost).toFixed(6));
-    } else {
-      bucket.estimatedSpendUsd = Number((bucket.estimatedSpendUsd + cost).toFixed(6));
-    }
+    const aliasKey = log.requestedAlias || 'unknown';
+    const userKey = log.attributedUser || 'anonymous';
+    addToRollup(byApp, appKey, isError, isCancelled, pTok, cTok, cost, log.costStatus);
+    addToRollup(byAlias, aliasKey, isError, isCancelled, pTok, cTok, cost, log.costStatus);
+    addToRollup(byUser, userKey, isError, isCancelled, pTok, cTok, cost, log.costStatus);
   }
 
   latencies.sort((a, b) => a - b);
@@ -258,6 +280,8 @@ export function computeObservabilityMetrics(
     estimatedSpendUsd: Number(estimatedSpendUsd.toFixed(6)),
     missingUsageCount,
     byApp,
+    byAlias,
+    byUser,
   };
 }
 
@@ -421,3 +445,321 @@ export function evaluateGatewayAlerts(params: {
 
   return alerts;
 }
+
+function escapePromLabel(value: string): string {
+  return value.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
+const DURATION_BUCKETS_MS = [50, 100, 250, 500, 1000, 2500, 5000, 10000, 30000];
+const TTFT_BUCKETS_MS = [50, 100, 250, 500, 1000, 2500, 5000];
+
+/**
+ * Renders Literouter operational telemetry in Prometheus text exposition format (v0.0.4).
+ */
+export function renderPrometheusMetrics(params: {
+  logs: RequestLogEntry[];
+  providers: ProviderConfig[];
+  activeConnectionsCount: number;
+  errorCodeCounts?: Map<string, number>;
+}): string {
+  const lines: string[] = [];
+
+  // 1. Request counts
+  lines.push('# HELP literouter_requests_total Total requests handled by Literouter.');
+  lines.push('# TYPE literouter_requests_total counter');
+  const reqCounts = new Map<string, number>();
+  const errCounts = new Map<string, number>();
+  const tokenCounts = new Map<string, number>();
+  const spendCounts = new Map<string, number>();
+
+  let durationSum = 0;
+  let durationCount = 0;
+  const durationBuckets = DURATION_BUCKETS_MS.map(() => 0);
+
+  let ttftSum = 0;
+  let ttftCount = 0;
+  const ttftBuckets = TTFT_BUCKETS_MS.map(() => 0);
+
+  for (const log of params.logs) {
+    const alias = escapePromLabel(log.requestedAlias || 'unknown');
+    const status = escapePromLabel(log.status);
+    const httpStatus = String(log.httpStatus || 0);
+    const app = escapePromLabel(log.appId || 'unscoped');
+
+    const reqKey = `alias="${alias}",status="${status}",http_status="${httpStatus}",app="${app}"`;
+    reqCounts.set(reqKey, (reqCounts.get(reqKey) ?? 0) + 1);
+
+    if (log.httpStatus >= 400 || log.status === 'failed' || log.status === 'rate-limited' || log.status === 'budget-exceeded') {
+      const code = escapePromLabel(
+        log.errorCode ||
+          (log.httpStatus === 402
+            ? 'budget_exceeded'
+            : log.httpStatus === 429
+              ? 'rate_limit_error'
+              : log.httpStatus === 504
+                ? 'upstream_timeout'
+                : log.httpStatus === 502
+                  ? 'upstream_stream_error'
+                  : log.httpStatus === 499
+                    ? 'client_cancelled'
+                    : 'upstream_exhausted'),
+      );
+      const errKey = `error_code="${code}",http_status="${httpStatus}",alias="${alias}",app="${app}"`;
+      errCounts.set(errKey, (errCounts.get(errKey) ?? 0) + 1);
+    }
+
+    if (Number.isFinite(log.latencyMs) && log.latencyMs >= 0) {
+      durationSum += log.latencyMs;
+      durationCount += 1;
+      for (let i = 0; i < DURATION_BUCKETS_MS.length; i += 1) {
+        if (log.latencyMs <= DURATION_BUCKETS_MS[i]) {
+          durationBuckets[i] += 1;
+        }
+      }
+    }
+
+    if (typeof log.ttftMs === 'number' && Number.isFinite(log.ttftMs) && log.ttftMs >= 0) {
+      ttftSum += log.ttftMs;
+      ttftCount += 1;
+      for (let i = 0; i < TTFT_BUCKETS_MS.length; i += 1) {
+        if (log.ttftMs <= TTFT_BUCKETS_MS[i]) {
+          ttftBuckets[i] += 1;
+        }
+      }
+    }
+
+    if (log.promptTokens > 0) {
+      const pKey = `type="prompt",alias="${alias}",app="${app}"`;
+      tokenCounts.set(pKey, (tokenCounts.get(pKey) ?? 0) + log.promptTokens);
+    }
+    if (log.completionTokens > 0) {
+      const cKey = `type="completion",alias="${alias}",app="${app}"`;
+      tokenCounts.set(cKey, (tokenCounts.get(cKey) ?? 0) + log.completionTokens);
+    }
+
+    const costStatus = escapePromLabel(log.costStatus || 'estimated');
+    const sKey = `cost_status="${costStatus}",alias="${alias}",app="${app}"`;
+    spendCounts.set(sKey, (spendCounts.get(sKey) ?? 0) + (log.costUsd || 0));
+  }
+
+  for (const [labels, count] of reqCounts.entries()) {
+    lines.push(`literouter_requests_total{${labels}} ${count}`);
+  }
+
+  // 2. Errors by code (include early validation/auth rejections tracked in errorCodeCounts)
+  lines.push('# HELP literouter_errors_total Total error responses by contract error code.');
+  lines.push('# TYPE literouter_errors_total counter');
+  if (params.errorCodeCounts) {
+    for (const [k, count] of params.errorCodeCounts.entries()) {
+      errCounts.set(k, (errCounts.get(k) ?? 0) + count);
+    }
+  }
+  for (const [labels, count] of errCounts.entries()) {
+    lines.push(`literouter_errors_total{${labels}} ${count}`);
+  }
+
+  // 3. Request latency histogram (ms)
+  lines.push('# HELP literouter_request_duration_ms End-to-end request duration in milliseconds.');
+  lines.push('# TYPE literouter_request_duration_ms histogram');
+  for (let i = 0; i < DURATION_BUCKETS_MS.length; i += 1) {
+    lines.push(
+      `literouter_request_duration_ms_bucket{le="${DURATION_BUCKETS_MS[i]}"} ${durationBuckets[i]}`,
+    );
+  }
+  lines.push(`literouter_request_duration_ms_bucket{le="+Inf"} ${durationCount}`);
+  lines.push(`literouter_request_duration_ms_sum ${durationSum}`);
+  lines.push(`literouter_request_duration_ms_count ${durationCount}`);
+
+  // 4. TTFT histogram (ms)
+  lines.push('# HELP literouter_ttft_ms Time-to-first-token for streaming requests in milliseconds.');
+  lines.push('# TYPE literouter_ttft_ms histogram');
+  for (let i = 0; i < TTFT_BUCKETS_MS.length; i += 1) {
+    lines.push(`literouter_ttft_ms_bucket{le="${TTFT_BUCKETS_MS[i]}"} ${ttftBuckets[i]}`);
+  }
+  lines.push(`literouter_ttft_ms_bucket{le="+Inf"} ${ttftCount}`);
+  lines.push(`literouter_ttft_ms_sum ${ttftSum}`);
+  lines.push(`literouter_ttft_ms_count ${ttftCount}`);
+
+  // 5. Tokens
+  lines.push('# HELP literouter_tokens_total Total tokens processed by alias and app.');
+  lines.push('# TYPE literouter_tokens_total counter');
+  for (const [labels, count] of tokenCounts.entries()) {
+    lines.push(`literouter_tokens_total{${labels}} ${count}`);
+  }
+
+  // 6. Spend USD
+  lines.push('# HELP literouter_spend_usd_total Total spend in USD classified by cost_status.');
+  lines.push('# TYPE literouter_spend_usd_total counter');
+  for (const [labels, usd] of spendCounts.entries()) {
+    lines.push(`literouter_spend_usd_total{${labels}} ${Number(usd.toFixed(6))}`);
+  }
+
+  // 7. Gauges
+  lines.push('# HELP literouter_active_connections Currently active in-flight inference requests.');
+  lines.push('# TYPE literouter_active_connections gauge');
+  lines.push(`literouter_active_connections ${params.activeConnectionsCount}`);
+
+  lines.push('# HELP literouter_provider_circuit_open Provider circuit breaker status (1=open, 0=closed/half-open).');
+  lines.push('# TYPE literouter_provider_circuit_open gauge');
+  for (const p of params.providers) {
+    const provLabel = escapePromLabel(p.id);
+    lines.push(`literouter_provider_circuit_open{provider="${provLabel}"} ${p.circuitState === 'open' ? 1 : 0}`);
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+export type AlertWebhookFormat = 'slack' | 'discord' | 'generic';
+
+export function formatAlertWebhookPayload(
+  alerts: GatewayAlert[],
+  format: AlertWebhookFormat = 'generic',
+): Record<string, unknown> {
+  const triggeredAt = new Date().toISOString();
+  const headline = `[Literouter Alert] ${alerts.length} active alert${alerts.length === 1 ? '' : 's'} detected`;
+
+  if (format === 'slack') {
+    return {
+      text: `${headline}: ${alerts.map((a) => `[${a.severity.toUpperCase()}] ${a.code} — ${a.message}`).join(' | ')}`,
+      blocks: [
+        {
+          type: 'header',
+          text: { type: 'plain_text', text: headline },
+        },
+        ...alerts.map((a) => ({
+          type: 'section',
+          text: {
+            type: 'mrkdwn',
+            text: `*[${a.severity.toUpperCase()}]* \`${a.code}\`${a.subject ? ` (${a.subject})` : ''}\n${a.message}`,
+          },
+        })),
+      ],
+    };
+  }
+
+  if (format === 'discord') {
+    return {
+      content: headline,
+      embeds: alerts.slice(0, 10).map((a) => ({
+        title: `[${a.severity.toUpperCase()}] ${a.code}`,
+        description: a.message,
+        color: a.severity === 'critical' ? 0xef5350 : 0xf59e0b,
+        timestamp: new Date(a.timestamp).toISOString(),
+        ...(a.subject ? { footer: { text: `subject: ${a.subject}` } } : {}),
+      })),
+    };
+  }
+
+  return {
+    service: 'literouter',
+    contractVersion: '1.0.0',
+    triggeredAt,
+    alerts,
+  };
+}
+
+export interface WebhookDispatchResult {
+  dispatched: boolean;
+  sentCount: number;
+  statusCode?: number;
+  error?: string;
+}
+
+/**
+ * Push webhook dispatcher with cooldown deduplication and SSRF validation.
+ */
+export class AlertWebhookDispatcher {
+  private readonly lastSentByKey = new Map<string, number>();
+  private readonly cooldownMs: number;
+  private readonly allowLocalhost: boolean;
+  private readonly dnsLookup?: DnsLookupFn;
+
+  constructor(opts?: { cooldownMs?: number; allowLocalhost?: boolean; dnsLookup?: DnsLookupFn }) {
+    this.cooldownMs = opts?.cooldownMs ?? 5 * 60_000;
+    this.allowLocalhost = Boolean(opts?.allowLocalhost);
+    this.dnsLookup = opts?.dnsLookup;
+  }
+
+  async dispatch(params: {
+    webhookUrl?: string;
+    format?: AlertWebhookFormat;
+    alerts: GatewayAlert[];
+    force?: boolean;
+    now?: number;
+  }): Promise<WebhookDispatchResult> {
+    const url = params.webhookUrl?.trim();
+    if (!url || params.alerts.length === 0) {
+      return { dispatched: false, sentCount: 0 };
+    }
+
+    const now = params.now ?? Date.now();
+    const toSend = params.force
+      ? params.alerts
+      : params.alerts.filter((a) => {
+          const dedupKey = `${a.code}:${a.subject || 'global'}:${a.severity}`;
+          const prev = this.lastSentByKey.get(dedupKey) ?? 0;
+          return now - prev >= this.cooldownMs;
+        });
+
+    if (toSend.length === 0) {
+      return { dispatched: false, sentCount: 0 };
+    }
+
+    if (!this.allowLocalhost) {
+      const check = await validateProviderUrlWithDns(url, { lookup: this.dnsLookup });
+      if (!check.valid) {
+        return {
+          dispatched: false,
+          sentCount: 0,
+          error: check.reason || 'Webhook URL failed SSRF validation.',
+        };
+      }
+    } else {
+      try {
+        const parsed = new URL(url);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          return { dispatched: false, sentCount: 0, error: 'Webhook URL must use http:// or https://' };
+        }
+      } catch {
+        return { dispatched: false, sentCount: 0, error: 'Invalid webhook URL.' };
+      }
+    }
+
+    const payload = formatAlertWebhookPayload(toSend, params.format || 'generic');
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'User-Agent': 'literouter-alert-webhook/1.0.0',
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (res.ok) {
+        for (const a of toSend) {
+          const dedupKey = `${a.code}:${a.subject || 'global'}:${a.severity}`;
+          this.lastSentByKey.set(dedupKey, now);
+        }
+        return { dispatched: true, sentCount: toSend.length, statusCode: res.status };
+      }
+      return {
+        dispatched: false,
+        sentCount: 0,
+        statusCode: res.status,
+        error: `Webhook endpoint returned HTTP ${res.status}`,
+      };
+    } catch (err) {
+      return {
+        dispatched: false,
+        sentCount: 0,
+        error: err instanceof Error ? err.message : 'Webhook request failed',
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+}
+

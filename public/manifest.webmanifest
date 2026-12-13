@@ -1,0 +1,17 @@
+{
+  "name": "Literouter Admin",
+  "short_name": "Literouter",
+  "description": "Local admin console for the Literouter multi-provider LLM API gateway.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0e14",
+  "theme_color": "#0b0e14",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

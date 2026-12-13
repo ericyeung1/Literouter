@@ -8,6 +8,14 @@ import type {
   VirtualKeyRecord,
 } from './types';
 
+function readEnv(key: string): string | undefined {
+  return typeof process !== 'undefined' && process.env ? process.env[key] : undefined;
+}
+
+function getProcessEnv(): Record<string, string | undefined> {
+  return typeof process !== 'undefined' && process.env ? process.env : {};
+}
+
 export const DEFAULT_PROVIDERS: ProviderConfig[] = [
   // --- Zero-Key / No API Key Required Providers ---
   {
@@ -265,11 +273,12 @@ export const DEFAULT_PROVIDERS: ProviderConfig[] = [
     docsUrl: 'https://ai.google.dev/gemini-api/docs/rate-limits',
     freeTierSummary: 'Generous AI Studio free tier · 1M context · Gemma open weights',
     recommendedModels: [
-      'gemini-4-hydrogen',
-      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gemini-2.5-flash-lite',
       'gemma-3-27b-it',
     ],
-    defaultModel: 'gemini-4-hydrogen',
+    defaultModel: readEnv('LITEROUTE_MODEL_GEMINI')?.trim() || 'gemini-2.5-flash',
     enabled: true,
     priority: 2,
     weight: 25,
@@ -340,6 +349,7 @@ export const DEFAULT_PROVIDERS: ProviderConfig[] = [
     freeTierSummary: 'Experiment Free Tier · 1 RPS · 1B tokens/month · Codestral',
     recommendedModels: [
       'mistral-small-latest',
+      'mistral-large-latest',
       'codestral-latest',
       'open-mistral-nemo',
       'pixtral-12b-2409',
@@ -1055,6 +1065,10 @@ export const DEFAULT_PROVIDERS: ProviderConfig[] = [
   },
 ];
 
+const DEFAULT_GEMINI_FLASH = () => readEnv('LITEROUTE_MODEL_GEMINI')?.trim() || 'gemini-2.5-flash';
+const DEFAULT_GEMINI_PRO = () => readEnv('LITEROUTE_MODEL_GEMINI_DEEP')?.trim() || 'gemini-2.5-pro';
+const DEFAULT_GEMINI_LITE = () => readEnv('LITEROUTE_MODEL_GEMINI_FAST')?.trim() || 'gemini-2.5-flash-lite';
+
 export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
   {
     id: 'grp-auto-smart',
@@ -1062,7 +1076,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
     description:
       'Smart context-aware & intent-aware router: auto-picks 1M/256k/128k pools for large context, coding pools for code, reasoning pools for analysis, and fastest healthy pools for chat.',
     targets: [
-      { providerId: 'gemini', upstreamModel: 'gemini-4-hydrogen' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_FLASH() },
       { providerId: 'groq', upstreamModel: 'llama-3.3-70b-versatile' },
       { providerId: 'cerebras', upstreamModel: 'llama-3.3-70b' },
       { providerId: 'mistral', upstreamModel: 'codestral-latest' },
@@ -1081,7 +1095,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
     description:
       'Dedicated large-context pool (128k to 1M tokens) for whole repositories, long PDFs, and multi-file logs.',
     targets: [
-      { providerId: 'gemini', upstreamModel: 'gemini-4-hydrogen' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_FLASH() },
       { providerId: 'dashscope-qwen', upstreamModel: 'qwen-long' },
       { providerId: 'ai21-studio', upstreamModel: 'jamba-1.5-mini' },
       { providerId: 'openrouter', upstreamModel: 'meta-llama/llama-3.3-70b-instruct:free' },
@@ -1103,14 +1117,14 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
       { providerId: 'ovh-ai', upstreamModel: 'Meta-Llama-3_3-70B-Instruct' },
       { providerId: 'hackclub-ai', upstreamModel: 'qwen/qwen3-32b' },
       { providerId: 'ollama-local', upstreamModel: 'llama3.3' },
-      { providerId: 'gemini', upstreamModel: 'gemini-4-hydrogen' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_FLASH() },
     ],
   },
   {
     id: 'grp-terminal-assistant',
     alias: 'terminal-assistant',
     description:
-      'Policy-backed Terminal assistant alias with streaming, tool calling, structured output, strict targets, and private no-cache handling.',
+      'Default Terminal chart copilot alias with streaming, tool calling, structured output, strict targets, and private no-cache handling.',
     privacyClass: 'private-no-cache',
     strictTargets: true,
     maxContextTokens: 128_000,
@@ -1144,7 +1158,83 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
       },
       {
         providerId: 'gemini',
-        upstreamModel: 'gemini-4-hydrogen',
+        upstreamModel: DEFAULT_GEMINI_FLASH(),
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+    ],
+  },
+  {
+    id: 'grp-terminal-fast',
+    alias: 'terminal-fast',
+    description:
+      'Low-latency Terminal alias for quick answers with strict targets and private no-cache handling.',
+    privacyClass: 'private-no-cache',
+    strictTargets: true,
+    maxContextTokens: 64_000,
+    maxOutputTokens: 2048,
+    capabilities: {
+      streaming: true,
+      tools: true,
+      structuredOutput: true,
+    },
+    targets: [
+      {
+        providerId: 'groq',
+        upstreamModel: 'llama-3.1-8b-instant',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'mistral',
+        upstreamModel: 'mistral-small-latest',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'gemini',
+        upstreamModel: DEFAULT_GEMINI_LITE(),
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+    ],
+  },
+  {
+    id: 'grp-terminal-deep',
+    alias: 'terminal-deep',
+    description:
+      'Long-context Terminal deep analysis alias with strict targets and private no-cache handling.',
+    privacyClass: 'private-no-cache',
+    strictTargets: true,
+    maxContextTokens: 200_000,
+    maxOutputTokens: 8192,
+    capabilities: {
+      streaming: true,
+      tools: true,
+      structuredOutput: true,
+    },
+    targets: [
+      {
+        providerId: 'openrouter',
+        upstreamModel: 'meta-llama/llama-3.3-70b-instruct:free',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'mistral',
+        upstreamModel: 'mistral-large-latest',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'gemini',
+        upstreamModel: DEFAULT_GEMINI_PRO(),
         supportsTools: true,
         supportsStructuredOutput: true,
         supportsStreaming: true,
@@ -1155,7 +1245,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
     id: 'grp-research-assistant',
     alias: 'research-assistant',
     description:
-      'Policy-backed StratLab research alias with long context, streaming, tool calling, structured output, strict targets, and private no-cache handling.',
+      'Default StratLab-Pro research alias with long context, streaming, tool calling, structured output, strict targets, and private no-cache handling.',
     privacyClass: 'private-no-cache',
     strictTargets: true,
     maxContextTokens: 200_000,
@@ -1189,7 +1279,90 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
       },
       {
         providerId: 'gemini',
-        upstreamModel: 'gemini-4-hydrogen',
+        upstreamModel: DEFAULT_GEMINI_PRO(),
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+    ],
+  },
+  {
+    id: 'grp-strategy-drafter',
+    alias: 'strategy-drafter',
+    description:
+      'StratLab-Pro strategy YAML drafting alias with strict JSON schema structured output, tool calling, streaming, and private no-cache handling.',
+    privacyClass: 'private-no-cache',
+    strictTargets: true,
+    maxContextTokens: 128_000,
+    maxOutputTokens: 4096,
+    capabilities: {
+      streaming: true,
+      tools: true,
+      structuredOutput: true,
+    },
+    targets: [
+      {
+        providerId: 'mistral',
+        upstreamModel: 'mistral-large-latest',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'openrouter',
+        upstreamModel: 'meta-llama/llama-3.3-70b-instruct:free',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'groq',
+        upstreamModel: 'llama-3.3-70b-versatile',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'gemini',
+        upstreamModel: DEFAULT_GEMINI_FLASH(),
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+    ],
+  },
+  {
+    id: 'grp-fast-research',
+    alias: 'fast-research',
+    description:
+      'Low-latency StratLab-Pro quick answers alias with strict targets and private no-cache handling.',
+    privacyClass: 'private-no-cache',
+    strictTargets: true,
+    maxContextTokens: 64_000,
+    maxOutputTokens: 2048,
+    capabilities: {
+      streaming: true,
+      tools: true,
+      structuredOutput: true,
+    },
+    targets: [
+      {
+        providerId: 'groq',
+        upstreamModel: 'llama-3.1-8b-instant',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'mistral',
+        upstreamModel: 'mistral-small-latest',
+        supportsTools: true,
+        supportsStructuredOutput: true,
+        supportsStreaming: true,
+      },
+      {
+        providerId: 'gemini',
+        upstreamModel: DEFAULT_GEMINI_LITE(),
         supportsTools: true,
         supportsStructuredOutput: true,
         supportsStreaming: true,
@@ -1205,7 +1378,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
       { providerId: 'groq', upstreamModel: 'llama-3.3-70b-versatile' },
       { providerId: 'cerebras', upstreamModel: 'llama-3.3-70b' },
       { providerId: 'sambanova', upstreamModel: 'Meta-Llama-3.3-70B-Instruct' },
-      { providerId: 'gemini', upstreamModel: 'gemini-4-hydrogen' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_FLASH() },
       { providerId: 'together', upstreamModel: 'meta-llama/Llama-3.3-70B-Instruct-Turbo-Free' },
       { providerId: 'openrouter', upstreamModel: 'meta-llama/llama-3.3-70b-instruct:free' },
       { providerId: 'chutes', upstreamModel: 'deepseek-ai/DeepSeek-V3-0324' },
@@ -1223,7 +1396,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
       { providerId: 'groq', upstreamModel: 'llama-3.3-70b-versatile' },
       { providerId: 'dashscope-qwen', upstreamModel: 'qwen2.5-coder-32b-instruct' },
       { providerId: 'pollinations', upstreamModel: 'qwen-coder' },
-      { providerId: 'gemini', upstreamModel: 'gemini-4-hydrogen' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_FLASH() },
     ],
   },
   {
@@ -1238,7 +1411,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
       { providerId: 'openrouter', upstreamModel: 'deepseek/deepseek-r1:free' },
       { providerId: 'chutes', upstreamModel: 'deepseek-ai/DeepSeek-R1' },
       { providerId: 'llm7', upstreamModel: 'deepseek-r1' },
-      { providerId: 'gemini', upstreamModel: 'gemini-4-hydrogen' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_PRO() },
     ],
   },
   {
@@ -1249,7 +1422,7 @@ export const DEFAULT_MODEL_GROUPS: ModelAliasGroup[] = [
     targets: [
       { providerId: 'cerebras', upstreamModel: 'llama3.1-8b' },
       { providerId: 'groq', upstreamModel: 'llama-3.1-8b-instant' },
-      { providerId: 'gemini', upstreamModel: 'gemini-3.5-flash-lite' },
+      { providerId: 'gemini', upstreamModel: DEFAULT_GEMINI_LITE() },
       { providerId: 'zhipu-glm', upstreamModel: 'glm-4-flash' },
       { providerId: 'siliconflow', upstreamModel: 'Qwen/Qwen2.5-7B-Instruct' },
       { providerId: 'mistral', upstreamModel: 'open-mistral-nemo' },
@@ -1372,250 +1545,189 @@ export const DEFAULT_TRAFFIC_HISTORY: TrafficBucket[] = [
   { label: 'Now', requests: 298, fallbacks: 11, errors: 1, avgLatencyMs: 270 },
 ];
 
-export const DEFAULT_LOGS: RequestLogEntry[] = [
-  {
-    id: 'req_a19f02',
-    timestamp: Date.now() - 15_000,
-    virtualKeyId: 'vk-ide-copilot',
-    virtualKeyName: 'IDE Autocomplete Agent',
-    requestedAlias: 'coding-free',
-    routedProviderId: 'cache',
-    routedProviderName: 'Semantic Cache',
-    upstreamModel: 'codestral-latest (cached)',
-    status: 'cache-hit',
-    httpStatus: 200,
-    latencyMs: 2,
-    promptTokens: 820,
-    completionTokens: 210,
-    tokensSavedByCompression: 148,
-    tokensPerSecond: 0,
-    costUsd: 0,
-    savedUsd: 0.00206,
-    fallbackCount: 0,
-    mode: 'live',
-    protocol: 'anthropic',
-    temperature: 0.1,
-    promptMessages: [
-      {
-        role: 'system',
-        content: 'You are a concise TypeScript code reviewer. Return only the fixed function.',
-      },
-      {
-        role: 'user',
-        content:
-          'Refactor our sliding-window rate limiter helper so it prunes timestamps older than 60s before checking RPM and TPM limits.',
-      },
-    ],
-    responsePreview:
-      'export function pruneWindow(samples: RateWindowSample[], now: number): RateWindowSample[] {\n  const cutoff = now - 60_000;\n  return samples.filter((s) => s.timestamp > cutoff);\n}',
-    hops: [
-      {
-        providerId: 'cache',
-        providerName: 'Semantic Response Cache',
-        upstreamModel: 'codestral-latest',
-        outcome: 'cache-hit',
-        statusCode: 200,
-        latencyMs: 2,
-        reason: 'Deterministic prompt hit within 300s TTL',
-      },
-    ],
-  },
-  {
-    id: 'req_9f2a8c',
-    timestamp: Date.now() - 45_000,
-    virtualKeyId: 'vk-local-dev',
-    virtualKeyName: 'Local Playground Key',
-    requestedAlias: 'open-70b-fast',
-    routedProviderId: 'cerebras',
-    routedProviderName: 'Cerebras Inference',
-    upstreamModel: 'llama-3.3-70b',
-    status: 'fallback-success',
-    httpStatus: 200,
-    latencyMs: 392,
-    promptTokens: 412,
-    completionTokens: 288,
-    tokensSavedByCompression: 64,
-    tokensPerSecond: 734.7,
-    costUsd: 0,
-    savedUsd: 0.00175,
-    fallbackCount: 1,
-    mode: 'live',
-    protocol: 'openai',
-    temperature: 0.2,
-    promptMessages: [
-      {
-        role: 'user',
-        content:
-          'Compare Groq LPU and Cerebras wafer-scale inference latency for Llama 3.3 70B when running behind an automatic failover gateway.',
-      },
-    ],
-    responsePreview:
-      'Both Groq and Cerebras deliver sub-second responses for Llama 3.3 70B (often 300–2,000+ tok/s). Pairing them behind a priority failover gateway ensures HTTP 429 rate-limit spikes on one free pool immediately cascade to the next healthy host.',
-    hops: [
-      {
-        providerId: 'groq',
-        providerName: 'Groq Cloud',
-        upstreamModel: 'llama-3.3-70b-versatile',
-        outcome: 'failed',
-        statusCode: 429,
-        latencyMs: 184,
-        reason: 'HTTP 429 Rate limit reached on free tier',
-      },
-      {
-        providerId: 'cerebras',
-        providerName: 'Cerebras Inference',
-        upstreamModel: 'llama-3.3-70b',
-        outcome: 'success',
-        statusCode: 200,
-        latencyMs: 208,
-      },
-    ],
-  },
-  {
-    id: 'req_8d4c11',
-    timestamp: Date.now() - 95_000,
-    virtualKeyId: 'vk-ide-copilot',
-    virtualKeyName: 'IDE Autocomplete Agent',
-    requestedAlias: 'zero-key-free',
-    routedProviderId: 'pollinations',
-    routedProviderName: 'Pollinations.ai (No Key)',
-    upstreamModel: 'openai',
-    status: 'success',
-    httpStatus: 200,
-    latencyMs: 618,
-    promptTokens: 540,
-    completionTokens: 194,
-    tokensSavedByCompression: 92,
-    tokensPerSecond: 313.9,
-    costUsd: 0,
-    savedUsd: 0.00147,
-    fallbackCount: 0,
-    mode: 'live',
-    protocol: 'openai',
-    promptMessages: [
-      {
-        role: 'user',
-        content:
-          'Generate a minimal Docker Compose healthcheck snippet using wget against http://127.0.0.1:18440/health.',
-      },
-    ],
-    responsePreview:
-      'healthcheck:\n  test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18440/health"]\n  interval: 30s\n  timeout: 5s\n  retries: 3',
-    hops: [
-      {
-        providerId: 'pollinations',
-        providerName: 'Pollinations.ai (No Key)',
-        upstreamModel: 'openai',
-        outcome: 'success',
-        statusCode: 200,
-        latencyMs: 618,
-      },
-    ],
-  },
-  {
-    id: 'req_7c1e90',
-    timestamp: Date.now() - 142_000,
-    virtualKeyId: 'vk-ci-eval',
-    virtualKeyName: 'CI Regression Runner',
-    requestedAlias: 'reasoning-free',
-    routedProviderId: 'gemini',
-    routedProviderName: 'Google Gemini',
-    upstreamModel: 'gemini-4-hydrogen',
-    status: 'fallback-success',
-    httpStatus: 200,
-    latencyMs: 744,
-    promptTokens: 640,
-    completionTokens: 512,
-    tokensSavedByCompression: 110,
-    tokensPerSecond: 688.2,
-    costUsd: 0,
-    savedUsd: 0.00346,
-    fallbackCount: 2,
-    mode: 'live',
-    protocol: 'anthropic',
-    temperature: 0.0,
-    promptMessages: [
-      {
-        role: 'system',
-        content: 'Analyze the failing integration test trace and identify the root cause.',
-      },
-      {
-        role: 'user',
-        content:
-          'Why did the circuit breaker remain open for 60 seconds after three consecutive HTTP 503 errors from upstream provider SambaNova?',
-      },
-    ],
-    responsePreview:
-      'The circuit breaker tripped to OPEN once consecutiveFailures reached the configured threshold of 3, and transitions to HALF-OPEN for recovery probing after the 60-second cooldown elapses.',
-    hops: [
-      {
-        providerId: 'groq',
-        providerName: 'Groq Cloud',
-        upstreamModel: 'deepseek-r1-distill-llama-70b',
-        outcome: 'failed',
-        statusCode: 429,
-        latencyMs: 140,
-        reason: 'HTTP 429 RPM ceiling hit',
-      },
-      {
-        providerId: 'sambanova',
-        providerName: 'SambaNova Cloud',
-        upstreamModel: 'DeepSeek-R1-Distill-Llama-70B',
-        outcome: 'failed',
-        statusCode: 503,
-        latencyMs: 212,
-        reason: 'HTTP 503 Upstream capacity saturated',
-      },
-      {
-        providerId: 'gemini',
-        providerName: 'Google Gemini',
-        upstreamModel: 'gemini-4-hydrogen',
-        outcome: 'success',
-        statusCode: 200,
-        latencyMs: 392,
-      },
-    ],
-  },
-  {
-    id: 'req_5a82e4',
-    timestamp: Date.now() - 410_000,
-    virtualKeyId: 'vk-ci-eval',
-    virtualKeyName: 'CI Regression Runner',
-    requestedAlias: 'open-70b-fast',
-    routedProviderId: null,
-    routedProviderName: 'Rate Limiter',
-    upstreamModel: '—',
-    status: 'rate-limited',
-    httpStatus: 429,
-    latencyMs: 2,
-    promptTokens: 0,
-    completionTokens: 0,
-    tokensPerSecond: 0,
-    costUsd: 0,
-    savedUsd: 0,
-    fallbackCount: 0,
-    mode: 'live',
-    protocol: 'openai',
-    promptMessages: [
-      {
-        role: 'user',
-        content: 'Run batch evaluation prompt #16 against open-70b-fast.',
-      },
-    ],
-    hops: [],
-    errorMessage: 'Virtual key RPM limit (15 RPM) exceeded. Retry in 14s.',
-  },
-];
+export const DEFAULT_LOGS: RequestLogEntry[] = [];
 
-export function createInitialGatewayState(): GatewayState {
+/**
+ * Generates clean 12-slot rolling 2-hour UTC traffic history buckets initialized to 0.
+ */
+export function createEmptyTrafficHistory(now = Date.now()): TrafficBucket[] {
+  const buckets: TrafficBucket[] = [];
+  const stepMs = 2 * 3_600_000;
+  const alignedEnd = Math.floor(now / stepMs) * stepMs;
+  for (let i = 11; i >= 0; i -= 1) {
+    const ts = alignedEnd - i * stepMs;
+    const d = new Date(ts);
+    const label = `${String(d.getUTCHours()).padStart(2, '0')}:00`;
+    buckets.push({ label, requests: 0, fallbacks: 0, errors: 0, avgLatencyMs: 0 });
+  }
+  return buckets;
+}
+
+/**
+ * Applies config/env overrides for upstream model IDs without hardcoding model IDs in code:
+ * - `LITEROUTE_MODEL_OVERRIDES_JSON`: JSON map `{ "<providerId>": "<upstreamModel>" }`
+ * - `LITEROUTE_ALIAS_TARGETS_JSON`: JSON map `{ "<alias>": [{ providerId, upstreamModel, ... }] }`
+ * - `LITEROUTE_MODEL_<PROVIDER_ID_UPPER>`: single provider default model override
+ */
+export function applyConfiguredModelOverrides(
+  providers: ProviderConfig[],
+  modelGroups: ModelAliasGroup[],
+  env: Record<string, string | undefined> = getProcessEnv(),
+): { warnings: string[] } {
+  const warnings: string[] = [];
+  const providerOverrides: Record<string, string> = {};
+
+  if (env.LITEROUTE_MODEL_OVERRIDES_JSON) {
+    try {
+      const parsed = JSON.parse(env.LITEROUTE_MODEL_OVERRIDES_JSON) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(parsed)) {
+        if (typeof v === 'string' && v.trim()) {
+          providerOverrides[k.trim()] = v.trim();
+        }
+      }
+    } catch (err) {
+      warnings.push(
+        `Invalid LITEROUTE_MODEL_OVERRIDES_JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  for (const p of providers) {
+    const envKey = `LITEROUTE_MODEL_${p.id.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`;
+    const envVal = env[envKey]?.trim();
+    const override = envVal || providerOverrides[p.id];
+    if (override) {
+      p.defaultModel = override;
+      if (!p.recommendedModels.includes(override)) {
+        p.recommendedModels = [override, ...p.recommendedModels];
+      }
+      for (const g of modelGroups) {
+        for (const t of g.targets) {
+          if (t.providerId === p.id) {
+            t.upstreamModel = override;
+          }
+        }
+      }
+    }
+  }
+
+  if (env.LITEROUTE_ALIAS_TARGETS_JSON) {
+    try {
+      const parsed = JSON.parse(env.LITEROUTE_ALIAS_TARGETS_JSON) as Record<
+        string,
+        Array<{
+          providerId?: string;
+          upstreamModel?: string;
+          supportsTools?: boolean;
+          supportsStructuredOutput?: boolean;
+          supportsStreaming?: boolean;
+        }>
+      >;
+      for (const [alias, rawTargets] of Object.entries(parsed)) {
+        if (!Array.isArray(rawTargets) || rawTargets.length === 0) continue;
+        const group = modelGroups.find((g) => g.alias.toLowerCase() === alias.toLowerCase());
+        if (!group) continue;
+        const cleaned = rawTargets
+          .filter((t) => typeof t.providerId === 'string' && typeof t.upstreamModel === 'string')
+          .map((t) => ({
+            providerId: t.providerId!.trim(),
+            upstreamModel: t.upstreamModel!.trim(),
+            supportsTools: t.supportsTools ?? true,
+            supportsStructuredOutput: t.supportsStructuredOutput ?? true,
+            supportsStreaming: t.supportsStreaming ?? true,
+          }));
+        if (cleaned.length > 0) {
+          group.targets = cleaned;
+        }
+      }
+    } catch (err) {
+      warnings.push(
+        `Invalid LITEROUTE_ALIAS_TARGETS_JSON: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+  }
+
+  return { warnings };
+}
+
+/**
+ * Validates configured alias target upstream model IDs against each provider's declared model list.
+ * Returns human-readable warnings for unknown/deprecated model IDs (logged at startup).
+ */
+export function validateCatalogModelIds(
+  providers: ProviderConfig[],
+  modelGroups: ModelAliasGroup[],
+): string[] {
+  const warnings: string[] = [];
+  const providerMap = new Map(providers.map((p) => [p.id, p]));
+  const deprecatedIds = new Set(['gemini-4-hydrogen', 'gemini-3.5-flash-lite']);
+
+  for (const group of modelGroups) {
+    for (const target of group.targets) {
+      const provider = providerMap.get(target.providerId);
+      if (!provider) {
+        warnings.push(
+          `Alias '${group.alias}' references unknown providerId '${target.providerId}'.`,
+        );
+        continue;
+      }
+      if (deprecatedIds.has(target.upstreamModel)) {
+        warnings.push(
+          `Alias '${group.alias}' uses deprecated/fictional model '${target.upstreamModel}' on provider '${provider.id}'.`,
+        );
+      } else if (
+        provider.recommendedModels.length > 0 &&
+        !provider.recommendedModels.includes(target.upstreamModel)
+      ) {
+        warnings.push(
+          `Alias '${group.alias}' target model '${target.upstreamModel}' is not in '${provider.id}' recommendedModels (${provider.recommendedModels.join(', ')}).`,
+        );
+      }
+    }
+  }
+  return warnings;
+}
+
+export function createInitialGatewayState(
+  env: Record<string, string | undefined> = getProcessEnv(),
+): GatewayState {
+  const providers = structuredClone(DEFAULT_PROVIDERS).map((p) => ({
+    ...p,
+    requestsLastMinute: 0,
+    recentRequestTimestamps: [],
+    totalRequests: 0,
+    totalErrors: 0,
+    totalTokens: 0,
+    lastUsedAt: null,
+  }));
+  const modelGroups = structuredClone(DEFAULT_MODEL_GROUPS);
+  applyConfiguredModelOverrides(providers, modelGroups, env);
+
+  const now = Date.now();
+  const utcDay = new Date(now).toISOString().slice(0, 10);
+  const utcMonth = utcDay.slice(0, 7);
+  const virtualKeys = structuredClone(DEFAULT_VIRTUAL_KEYS).map((k) => ({
+    ...k,
+    totalRequests: 0,
+    totalTokens: 0,
+    totalCostUsd: 0,
+    dailyCostUsd: 0,
+    monthlyCostUsd: 0,
+    dailyCostDayKey: utcDay,
+    monthlyCostMonthKey: utcMonth,
+    estimatedSavedUsd: 0,
+    lastUsedAt: null,
+    recentWindow: [],
+  }));
+
   return {
-    providers: structuredClone(DEFAULT_PROVIDERS),
-    modelGroups: structuredClone(DEFAULT_MODEL_GROUPS),
+    providers,
+    modelGroups,
     router: structuredClone(DEFAULT_ROUTER_SETTINGS),
-    virtualKeys: structuredClone(DEFAULT_VIRTUAL_KEYS),
-    logs: structuredClone(DEFAULT_LOGS),
-    trafficHistory: structuredClone(DEFAULT_TRAFFIC_HISTORY),
-    totalCacheHits: 186,
-    totalTokensCompressed: 412800,
+    virtualKeys,
+    logs: [],
+    trafficHistory: createEmptyTrafficHistory(now),
+    totalCacheHits: 0,
+    totalTokensCompressed: 0,
   };
 }

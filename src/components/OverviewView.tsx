@@ -83,6 +83,8 @@ function getLogStatusDisplay(status: RequestLogEntry['status']): {
       return { label: '429 Rate Limited', tone: 'text-red-600 dark:text-red-400' };
     case 'budget-exceeded':
       return { label: '402 Budget Cap', tone: 'text-red-600 dark:text-red-400' };
+    case 'cancelled':
+      return { label: '499 Cancelled', tone: 'text-amber-600 dark:text-amber-400' };
     default:
       return { label: '503 Exhausted', tone: 'text-red-600 dark:text-red-400' };
   }
@@ -116,7 +118,8 @@ export function OverviewView({
         statusFilter === 'errors' &&
         log.status !== 'failed' &&
         log.status !== 'rate-limited' &&
-        log.status !== 'budget-exceeded'
+        log.status !== 'budget-exceeded' &&
+        log.status !== 'cancelled'
       ) {
         return false;
       }
@@ -156,69 +159,67 @@ export function OverviewView({
       {/* Top 4-column KPI strip */}
       <section aria-label="Gateway key performance indicators">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Active Connections</span>
-              <span className="font-mono tabular-nums">
-                {metrics.healthyProviders}/{metrics.enabledProviders} pools up
+          <div className="eco-card p-4">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Active Connections</span>
+              <span className="font-mono tabular-nums whitespace-nowrap">
+                {metrics.healthyProviders}/{metrics.enabledProviders} up
               </span>
             </div>
             <div className="mt-2 flex items-baseline gap-2.5">
-              <span className="font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              <span className="font-mono text-2xl font-semibold tabular-nums text-[var(--eco-text)]">
                 {metrics.activeConnectionCount}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                {metrics.keylessProviders} keyless · {metrics.configuredProviders} keyed ready
+              <span className="text-xs text-[var(--eco-muted)]">
+                {metrics.keylessProviders} keyless · {metrics.configuredProviders} keyed
               </span>
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Requests (24h)</span>
-              <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400">
-                {metrics.successRate}% success
+          <div className="eco-card p-4">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Requests (24h)</span>
+              <span className="font-mono tabular-nums whitespace-nowrap text-[#26a69a]">
+                {metrics.successRate}% ok
               </span>
             </div>
             <div className="mt-2 flex items-baseline gap-2.5">
-              <span className="font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              <span className="font-mono text-2xl font-semibold tabular-nums text-[var(--eco-text)]">
                 {metrics.totalRequests24h.toLocaleString()}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                across {state.modelGroups.length} model groups
+              <span className="text-xs text-[var(--eco-muted)]">
+                {state.modelGroups.length} model groups
               </span>
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-              <span>Auto-Fallbacks (24h)</span>
-              <span className="font-mono tabular-nums">{metrics.avgLatencyMs}ms avg</span>
+          <div className="eco-card p-4">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Auto-Fallbacks</span>
+              <span className="font-mono tabular-nums whitespace-nowrap">
+                {metrics.avgLatencyMs}ms avg
+              </span>
             </div>
             <div className="mt-2 flex items-baseline gap-2.5">
-              <span className="font-mono text-2xl font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              <span className="font-mono text-2xl font-semibold tabular-nums text-[var(--eco-text)]">
                 {metrics.fallbacksTriggered.toLocaleString()}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                rerouted on 429/5xx/timeout
-              </span>
+              <span className="text-xs text-[var(--eco-muted)]">on 429/5xx/timeout</span>
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+          <div className="eco-card p-4">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
               <span className="whitespace-nowrap">Estimated Saved</span>
               <span className="font-mono tabular-nums whitespace-nowrap">
                 ${metrics.totalSpendUsd.toFixed(2)} billed
               </span>
             </div>
             <div className="mt-2 flex items-baseline gap-2.5">
-              <span className="font-mono text-2xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-400">
+              <span className="font-mono text-2xl font-semibold tabular-nums text-[#26a69a]">
                 ${metrics.totalSavedUsd.toFixed(2)}
               </span>
-              <span className="text-xs text-slate-500 dark:text-slate-400">
-                vs commercial API rates
-              </span>
+              <span className="text-xs text-[var(--eco-muted)]">vs paid APIs</span>
             </div>
           </div>
         </div>
@@ -226,70 +227,70 @@ export function OverviewView({
         {/* Secondary Token Usage & Performance Metrics Bar */}
         <div
           aria-label="Token usage and latency telemetry"
-          className="mt-4 grid grid-cols-1 divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white sm:grid-cols-2 sm:divide-y-0 sm:divide-x xl:grid-cols-4 dark:divide-slate-800 dark:border-slate-800 dark:bg-slate-900"
+          className="eco-card mt-4 grid grid-cols-1 divide-y divide-[var(--eco-border)] sm:grid-cols-2 sm:divide-y-0 sm:divide-x xl:grid-cols-4"
         >
-          <div className="px-5 py-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Total Tokens Used</span>
+          <div className="px-4 py-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Total Tokens</span>
               <span className="font-mono tabular-nums whitespace-nowrap">
-                ~{metrics.avgTokensPerRequest.toLocaleString()} tok/req
+                ~{metrics.avgTokensPerRequest.toLocaleString()}/req
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              <span className="font-mono text-lg font-semibold tabular-nums whitespace-nowrap text-[var(--eco-text)]">
                 {formatCompactTokens(metrics.totalTokensUsed)}
               </span>
-              <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+              <span className="font-mono text-[11px] tabular-nums whitespace-nowrap text-[var(--eco-muted)]">
                 {promptPct}% in · {completionPct}% out
               </span>
             </div>
           </div>
 
-          <div className="px-5 py-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Output Throughput</span>
+          <div className="px-4 py-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Throughput</span>
               <span className="font-mono tabular-nums whitespace-nowrap">avg speed</span>
             </div>
             <div className="mt-1.5 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              <span className="font-mono text-lg font-semibold tabular-nums whitespace-nowrap text-[var(--eco-text)]">
                 {metrics.avgTokensPerSecond > 0 ? `${metrics.avgTokensPerSecond} tok/s` : '—'}
               </span>
-              <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+              <span className="font-mono text-[11px] tabular-nums whitespace-nowrap text-[var(--eco-muted)]">
                 {formatCompactTokens(metrics.totalCompletionTokens)} out
               </span>
             </div>
           </div>
 
-          <div className="px-5 py-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Latency Percentiles</span>
+          <div className="px-4 py-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Latency</span>
               <span className="font-mono tabular-nums whitespace-nowrap">
                 avg {metrics.avgLatencyMs}ms
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-slate-50">
+              <span className="font-mono text-lg font-semibold tabular-nums whitespace-nowrap text-[var(--eco-text)]">
                 P50 {metrics.p50LatencyMs}ms
               </span>
-              <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
+              <span className="font-mono text-[11px] tabular-nums whitespace-nowrap text-[var(--eco-muted)]">
                 P95 {metrics.p95LatencyMs}ms
               </span>
             </div>
           </div>
 
-          <div className="px-5 py-3.5">
-            <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-              <span>Cache &amp; Error Rate</span>
+          <div className="px-4 py-3.5">
+            <div className="flex items-center justify-between gap-2 text-xs text-[var(--eco-muted)]">
+              <span className="whitespace-nowrap">Cache &amp; Errors</span>
               <span className="font-mono tabular-nums whitespace-nowrap">
-                {metrics.errorRatePct}% errors
+                {metrics.errorRatePct}% err
               </span>
             </div>
             <div className="mt-1.5 flex items-baseline justify-between gap-2">
-              <span className="font-mono text-lg font-semibold tabular-nums text-blue-700 dark:text-blue-400">
+              <span className="font-mono text-lg font-semibold tabular-nums whitespace-nowrap text-[var(--eco-accent)]">
                 {metrics.cacheHitRatePct}% cache
               </span>
-              <span className="font-mono text-[11px] tabular-nums text-slate-500 dark:text-slate-400">
-                {formatCompactTokens(metrics.tokensCompressed)} trimmed
+              <span className="font-mono text-[11px] tabular-nums whitespace-nowrap text-[var(--eco-muted)]">
+                {formatCompactTokens(metrics.tokensCompressed)} trim
               </span>
             </div>
           </div>
@@ -298,13 +299,13 @@ export function OverviewView({
 
       {/* Main Chart + Active Connections Split */}
       <section className="grid grid-cols-1 gap-6 xl:grid-cols-3">
-        <div className="rounded-lg border border-slate-200 bg-white p-5 xl:col-span-2 dark:border-slate-800 dark:bg-slate-900">
+        <div className="eco-card p-5 xl:col-span-2">
           <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
             <div>
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
+              <h2 className="text-base font-semibold text-[var(--eco-text)]">
                 Request Volume, Failovers &amp; Latency
               </h2>
-              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              <p className="mt-0.5 text-xs text-[var(--eco-muted)]">
                 Rolling 24-hour gateway telemetry · Strategy: {state.router.strategy}
               </p>
             </div>
@@ -312,7 +313,7 @@ export function OverviewView({
               type="button"
               onClick={onQuickDryRun}
               disabled={isDryRunning}
-              className="inline-flex h-9 items-center gap-2 rounded-md border border-slate-300 bg-white px-3.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 disabled:opacity-50 whitespace-nowrap shrink-0 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              className="inline-flex h-9 items-center gap-2 rounded-[var(--eco-radius)] border border-[var(--eco-border)] bg-[var(--eco-bg)] px-3.5 text-xs font-medium text-[var(--eco-text)] transition-colors hover:border-[var(--eco-accent)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--eco-accent)] disabled:opacity-50 whitespace-nowrap shrink-0"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isDryRunning ? 'animate-spin' : ''}`} />
               {isDryRunning ? 'Running Probe…' : 'Run Failover Probe'}
@@ -322,7 +323,7 @@ export function OverviewView({
           <TrafficChart buckets={state.trafficHistory} />
         </div>
 
-        <div className="flex flex-col rounded-lg border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="eco-card flex flex-col p-5">
           <div className="mb-4 flex items-start justify-between gap-3">
             <div>
               <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
@@ -350,46 +351,46 @@ export function OverviewView({
                 appear here in real time via SSE.
               </p>
 
-              <div className="space-y-2 border-t border-slate-100 pt-4 text-xs dark:border-slate-800">
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Semantic Cache</span>
-                  <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
+              <div className="space-y-2 border-t border-[var(--eco-border)] pt-4 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-[var(--eco-muted)]">Semantic Cache</span>
+                  <span className="text-right font-mono tabular-nums text-[var(--eco-text)]">
                     {state.router.enableSemanticCache
                       ? `${metrics.cacheHits} hits · ${overview.cacheEntryCount} stored`
                       : 'Disabled'}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Prompt Compression</span>
-                  <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                    {state.router.promptCompression} · {(metrics.tokensCompressed / 1000).toFixed(1)}k tok saved
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-[var(--eco-muted)]">Compression</span>
+                  <span className="text-right font-mono tabular-nums text-[var(--eco-text)]">
+                    {state.router.promptCompression} · {(metrics.tokensCompressed / 1000).toFixed(1)}k tok
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Circuit Breaker</span>
-                  <span className="font-mono tabular-nums text-slate-800 dark:text-slate-200">
-                    {state.router.circuitFailureThreshold} fails · {state.router.circuitCooldownSec}s cooldown
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-[var(--eco-muted)]">Circuit Breaker</span>
+                  <span className="text-right font-mono tabular-nums text-[var(--eco-text)]">
+                    {state.router.circuitFailureThreshold} fails · {state.router.circuitCooldownSec}s
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">External API Port</span>
-                  <span className="font-mono text-slate-800 dark:text-slate-200">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-[var(--eco-muted)]">Inference Port</span>
+                  <span className="text-right font-mono text-[var(--eco-text)]">
                     {overview.proxyListener?.listening ? (
-                      <span className="text-emerald-600 dark:text-emerald-400">
-                        0.0.0.0:{overview.proxyListener.port} (Open)
+                      <span className="text-[#26a69a]">
+                        :{overview.proxyListener.port} (Open)
                       </span>
                     ) : overview.proxyListener?.enabled ? (
-                      <span className="text-amber-600 dark:text-amber-400">
+                      <span className="text-amber-400">
                         :{overview.proxyListener.port} (Unavailable)
                       </span>
                     ) : (
-                      `Disabled · :${overview.proxyListener?.mainPort ?? 3000} only`
+                      `Disabled · :${overview.proxyListener?.mainPort ?? 3000}`
                     )}
                   </span>
                 </div>
-                <div className="flex items-center justify-between">
-                  <span className="text-slate-500 dark:text-slate-400">Protocols</span>
-                  <span className="font-mono text-slate-800 dark:text-slate-200">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="shrink-0 text-[var(--eco-muted)]">Protocols</span>
+                  <span className="text-right font-mono text-[var(--eco-text)]">
                     OpenAI SSE + Anthropic
                   </span>
                 </div>
@@ -418,8 +419,8 @@ export function OverviewView({
       </section>
 
       {/* Provider Health & Failover Test Matrix */}
-      <section className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+      <section className="eco-card">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--eco-border)] px-5 py-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
               Enabled Provider Health &amp; Failover Controls
@@ -433,7 +434,7 @@ export function OverviewView({
           </span>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -548,11 +549,71 @@ export function OverviewView({
             </tbody>
           </table>
         </div>
+
+        {/* Mobile Provider Health Cards */}
+        <div className="divide-y divide-[var(--eco-border)] md:hidden">
+          {enabledProviders.map((provider) => {
+            const health = getProviderHealthLabel(provider);
+            const isBusy = busyProviderId === provider.id;
+            return (
+              <div key={`mob-${provider.id}`} className="space-y-2.5 p-4 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="truncate font-semibold text-[var(--eco-text)]">
+                      {provider.name}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-[var(--eco-muted)]">
+                      {provider.defaultModel}
+                    </div>
+                  </div>
+                  <span className={`shrink-0 font-medium ${health.tone}`}>{health.label}</span>
+                </div>
+                <div className="grid grid-cols-3 gap-2 font-mono text-[11px] tabular-nums text-[var(--eco-muted)]">
+                  <div>P{provider.priority}</div>
+                  <div>{provider.avgLatencyMs}ms avg</div>
+                  <div className="text-right">
+                    {provider.requestsLastMinute}/{provider.rpmLimit} RPM
+                  </div>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {provider.circuitState === 'open' && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => onResetCircuit(provider)}
+                      aria-label={`Reset circuit for ${provider.name}`}
+                      className="min-h-[44px] flex-1 rounded-md border border-[var(--eco-border)] px-3 text-xs font-medium text-[var(--eco-text)]"
+                    >
+                      Reset Circuit
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => onToggleOutage(provider)}
+                    aria-label={
+                      provider.simulatedOutage
+                        ? `Restore ${provider.name}`
+                        : `Simulate outage on ${provider.name}`
+                    }
+                    className={`min-h-[44px] flex-1 rounded-md px-3 text-xs font-medium ${
+                      provider.simulatedOutage
+                        ? 'bg-[#26a69a] text-white'
+                        : 'border border-[var(--eco-border)] bg-[var(--eco-bg)] text-[var(--eco-text)]'
+                    }`}
+                  >
+                    {provider.simulatedOutage ? 'Restore Pool' : 'Simulate Outage'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </section>
 
       {/* Recent Requests & Multi-Hop Failover Log */}
-      <section className="rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 px-5 py-4 dark:border-slate-800">
+      <section className="eco-card">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--eco-border)] px-5 py-4">
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-slate-50">
               Recent Routed Requests
@@ -601,7 +662,7 @@ export function OverviewView({
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        <div className="hidden overflow-x-auto md:block">
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-200 text-xs font-medium text-slate-500 dark:border-slate-800 dark:text-slate-400">
@@ -768,24 +829,26 @@ export function OverviewView({
                                 </div>
                                 <div>
                                   <div className="text-slate-500 dark:text-slate-400">
-                                    Latency / Throughput
+                                    Latency / TTFT
                                   </div>
                                   <div className="mt-0.5 font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
                                     {log.latencyMs}ms
-                                    {computedTps > 0 ? ` · ${computedTps} tok/s` : ''}
+                                    {typeof log.ttftMs === 'number' && log.ttftMs > 0
+                                      ? ` · TTFT ${log.ttftMs}ms`
+                                      : computedTps > 0
+                                        ? ` · ${computedTps} tok/s`
+                                        : ''}
                                   </div>
                                 </div>
                                 <div>
                                   <div className="text-slate-500 dark:text-slate-400">
-                                    Protocol &amp; Params
+                                    Protocol &amp; Cost Class
                                   </div>
                                   <div className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-slate-100">
                                     {log.protocol === 'anthropic'
                                       ? 'Anthropic /v1/messages'
                                       : 'OpenAI /v1/chat'}
-                                    {typeof log.temperature === 'number'
-                                      ? ` · T=${log.temperature}`
-                                      : ''}
+                                    {log.costStatus ? ` · ${log.costStatus}` : ''}
                                   </div>
                                 </div>
                               </div>
@@ -944,6 +1007,65 @@ export function OverviewView({
               )}
             </tbody>
           </table>
+        </div>
+
+        {/* Mobile Recent Requests Card List */}
+        <div className="divide-y divide-[var(--eco-border)] md:hidden">
+          {filteredLogs.length === 0 ? (
+            <div className="px-5 py-8 text-center text-xs text-[var(--eco-muted)]">
+              No matching gateway logs found.
+            </div>
+          ) : (
+            filteredLogs.slice(0, 20).map((log) => {
+              const statusMeta = getLogStatusDisplay(log.status);
+              const isExpanded = expandedLogId === log.id;
+              const totalTokens = log.promptTokens + log.completionTokens;
+              return (
+                <div key={`mob-log-${log.id}`} className="p-4 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setExpandedLogId(isExpanded ? null : log.id)}
+                    aria-expanded={isExpanded}
+                    className="flex min-h-[44px] w-full items-start justify-between gap-2 text-left"
+                  >
+                    <div className="min-w-0">
+                      <div className="truncate font-mono font-semibold text-[var(--eco-text)]">
+                        {log.requestedAlias} → {log.routedProviderName}
+                      </div>
+                      <div className="mt-0.5 font-mono text-[11px] text-[var(--eco-muted)]">
+                        {formatRelativeTime(log.timestamp, serverTime)} · {log.virtualKeyName}
+                      </div>
+                    </div>
+                    <div className="shrink-0 text-right font-mono tabular-nums">
+                      <div className={`font-semibold ${statusMeta.tone}`}>{statusMeta.label}</div>
+                      <div className="text-[11px] text-[var(--eco-muted)]">
+                        {log.latencyMs}ms · {totalTokens.toLocaleString()} tok
+                      </div>
+                    </div>
+                  </button>
+                  {isExpanded && (
+                    <div className="mt-2 space-y-2 rounded border border-[var(--eco-border)] bg-[var(--eco-bg)] p-3 font-mono text-[11px]">
+                      <div className="text-[var(--eco-muted)]">
+                        ID: <span className="text-[var(--eco-text)]">{log.id}</span>
+                      </div>
+                      <div className="text-[var(--eco-muted)]">
+                        Model: <span className="text-[var(--eco-text)]">{log.upstreamModel}</span>
+                      </div>
+                      <div className="text-[var(--eco-muted)]">
+                        Cost:{' '}
+                        <span className="text-[var(--eco-text)]">
+                          ${log.costUsd.toFixed(4)} ({log.costStatus ?? 'estimated'})
+                        </span>
+                      </div>
+                      {log.errorMessage && (
+                        <div className="text-[#ef5350]">{log.errorMessage}</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
         </div>
       </section>
     </div>

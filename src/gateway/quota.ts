@@ -13,8 +13,34 @@ export interface QuotaAcquireResult {
   allowed: boolean;
   reservationId?: string;
   httpStatus: number;
+  errorCode?: string;
   reason?: string;
   retryAfterSec?: number;
+}
+
+/**
+ * Resets a virtual key's dailyCostUsd / monthlyCostUsd automatically when the UTC calendar
+ * day (YYYY-MM-DD) or month (YYYY-MM) rolls over. Returns true if any rollover occurred.
+ */
+export function syncVirtualKeyBudgetRollover(key: VirtualKeyRecord, now = Date.now()): boolean {
+  const iso = new Date(now).toISOString();
+  const utcDay = iso.slice(0, 10);
+  const utcMonth = iso.slice(0, 7);
+  let rolled = false;
+
+  if (key.dailyCostDayKey && key.dailyCostDayKey !== utcDay) {
+    key.dailyCostUsd = 0;
+    rolled = true;
+  }
+  key.dailyCostDayKey = utcDay;
+
+  if (key.monthlyCostMonthKey && key.monthlyCostMonthKey !== utcMonth) {
+    key.monthlyCostUsd = 0;
+    rolled = true;
+  }
+  key.monthlyCostMonthKey = utcMonth;
+
+  return rolled;
 }
 
 interface ActiveReservation {
@@ -40,14 +66,41 @@ export class QuotaReservationManager {
     return this.inFlightByKey.get(keyId) ?? 0;
   }
 
+  exportUserWindows(now = Date.now()): Record<string, number[]> {
+    const cutoff = now - 60_000;
+    const out: Record<string, number[]> = {};
+    for (const [user, list] of this.userWindows.entries()) {
+      const fresh = list.filter((ts) => ts > cutoff);
+      if (fresh.length > 0) {
+        out[user] = fresh;
+      }
+    }
+    return out;
+  }
+
+  importUserWindows(windows: Record<string, number[]>, now = Date.now()): void {
+    const cutoff = now - 60_000;
+    this.userWindows.clear();
+    for (const [user, list] of Object.entries(windows)) {
+      if (!Array.isArray(list)) continue;
+      const fresh = list.filter((ts) => typeof ts === 'number' && ts > cutoff);
+      if (fresh.length > 0) {
+        this.userWindows.set(user, fresh);
+      }
+    }
+  }
+
   tryAcquire(params: QuotaAcquireParams): QuotaAcquireResult {
     const { key, estimatedTokens, router, attributedUser } = params;
     const now = params.now ?? Date.now();
+
+    syncVirtualKeyBudgetRollover(key, now);
 
     if (!key.active) {
       return {
         allowed: false,
         httpStatus: 401,
+        errorCode: 'key_revoked',
         reason: `Virtual key '${key.name}' is disabled or revoked.`,
       };
     }
@@ -56,6 +109,7 @@ export class QuotaReservationManager {
       return {
         allowed: false,
         httpStatus: 401,
+        errorCode: 'key_expired',
         reason: `Virtual key '${key.name}' has expired after rotation overlap.`,
       };
     }
@@ -70,6 +124,7 @@ export class QuotaReservationManager {
       return {
         allowed: false,
         httpStatus: 429,
+        errorCode: 'rate_limit_error',
         reason: `Virtual key concurrency limit (${maxConcurrent} in-flight requests) exceeded.`,
         retryAfterSec: 1,
       };
@@ -83,6 +138,7 @@ export class QuotaReservationManager {
         return {
           allowed: false,
           httpStatus: 429,
+          errorCode: 'rate_limit_error',
           reason: `Virtual key RPM limit (${key.rpmLimit} RPM) exceeded. Retry in ${retryAfterSec}s.`,
           retryAfterSec,
         };
@@ -96,6 +152,7 @@ export class QuotaReservationManager {
         return {
           allowed: false,
           httpStatus: 429,
+          errorCode: 'rate_limit_error',
           reason: `Virtual key TPM limit (${key.tpmLimit.toLocaleString()} TPM) exceeded. Retry in ${retryAfterSec}s.`,
           retryAfterSec,
         };
@@ -111,6 +168,7 @@ export class QuotaReservationManager {
           return {
             allowed: false,
             httpStatus: 429,
+            errorCode: 'rate_limit_error',
             reason: `Per-user RPM limit (${key.perUserRpmLimit} RPM) exceeded. Retry in ${retryAfterSec}s.`,
             retryAfterSec,
           };
@@ -124,6 +182,7 @@ export class QuotaReservationManager {
         return {
           allowed: false,
           httpStatus: 402,
+          errorCode: 'budget_exceeded',
           reason: `Daily budget cap ($${key.dailyBudgetUsd.toFixed(2)}) reached for key '${key.name}'.`,
         };
       }
@@ -131,6 +190,7 @@ export class QuotaReservationManager {
         return {
           allowed: false,
           httpStatus: 402,
+          errorCode: 'budget_exceeded',
           reason: `Monthly budget cap ($${key.monthlyBudgetUsd.toFixed(2)}) reached for key '${key.name}'.`,
         };
       }

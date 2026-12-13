@@ -409,8 +409,13 @@ test('L02 scoped app keys, alias/output enforcement, rotation with overlap, revo
     assert.equal(lastUpHeaders['x-app-user-id'], undefined);
     assert.equal(seenUpstreamBodies[seenUpstreamBodies.length - 1].max_tokens, 2048);
 
-    // Verify raw prompt logging is OFF by default in persisted store
-    const storedText = fs.readFileSync(path.join(dataDir, 'gateway-store.json'), 'utf8');
+    // Verify raw prompt logging is OFF by default in persisted SQLite WAL store
+    const storedText = ['gateway.db', 'gateway.db-wal', 'gateway-store.json']
+      .map((f) => path.join(dataDir, f))
+      .filter((p) => fs.existsSync(p))
+      .map((p) => fs.readFileSync(p).toString('utf8'))
+      .join('\n');
+    assert.ok(storedText.length > 0, 'Expected persisted SQLite store in dataDir');
     assert.equal(
       storedText.includes('SENSITIVE_PROMPT_TEXT_DO_NOT_LOG'),
       false,

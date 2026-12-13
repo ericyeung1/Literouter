@@ -1,4 +1,7 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
+import { syncVirtualKeyBudgetRollover } from './quota';
 import type {
   CapturedMessage,
   ModelAliasGroup,
@@ -71,21 +74,116 @@ export function validateProviderUrl(rawUrl: string): UrlValidationResult {
 
   const ipv4Match = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (ipv4Match) {
-    const [a, b] = [Number(ipv4Match[1]), Number(ipv4Match[2])];
-    if (
+    if (isPrivateOrReservedIp(host)) {
+      return { valid: false, reason: 'Private, loopback, and metadata IP ranges are blocked.' };
+    }
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Checks whether a literal IPv4 or IPv6 address (including IPv4-mapped IPv6 like ::ffff:127.0.0.1)
+ * belongs to a loopback, RFC1918 private, link-local/metadata, CGNAT, or reserved range.
+ */
+export function isPrivateOrReservedIp(rawIp: string): boolean {
+  let ip = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!ip) return true;
+
+  // Strip IPv6 zone index if present
+  const zoneIdx = ip.indexOf('%');
+  if (zoneIdx >= 0) ip = ip.slice(0, zoneIdx);
+
+  // Unwrap IPv4-mapped IPv6 addresses (::ffff:a.b.c.d or ::ffff:xxxx:yyyy)
+  if (ip.startsWith('::ffff:')) {
+    const mapped = ip.slice(7);
+    if (net.isIPv4(mapped)) {
+      ip = mapped;
+    } else {
+      const hexParts = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(mapped);
+      if (hexParts) {
+        const hi = parseInt(hexParts[1], 16);
+        const lo = parseInt(hexParts[2], 16);
+        ip = `${(hi >> 8) & 255}.${hi & 255}.${(lo >> 8) & 255}.${lo & 255}`;
+      }
+    }
+  }
+
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split('.').map(Number);
+    return (
       a === 0 ||
       a === 10 ||
       a === 127 ||
       (a === 169 && b === 254) ||
       (a === 172 && b >= 16 && b <= 31) ||
       (a === 192 && b === 168) ||
-      (a === 100 && b >= 64 && b <= 127)
-    ) {
-      return { valid: false, reason: 'Private, loopback, and metadata IP ranges are blocked.' };
-    }
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
   }
 
-  return { valid: true };
+  if (net.isIPv6(ip)) {
+    if (ip === '::' || ip === '::1') return true;
+    const firstHextet = ip.split(':')[0] || '0';
+    const val = parseInt(firstHextet, 16);
+    if (!Number.isFinite(val)) return true;
+    // fc00::/7 (ULA), fe80::/10 (link-local), ff00::/8 (multicast), 0000::/8
+    if ((val & 0xfe00) === 0xfc00) return true;
+    if ((val & 0xffc0) === 0xfe80) return true;
+    if ((val & 0xff00) === 0xff00) return true;
+    return false;
+  }
+
+  return true;
+}
+
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
+/**
+ * Validates a provider URL syntactically AND resolves its DNS records to block
+ * DNS-rebinding SSRF attacks targeting loopback, RFC1918 private, or metadata IPs.
+ */
+export async function validateProviderUrlWithDns(
+  rawUrl: string,
+  opts?: { lookup?: DnsLookupFn },
+): Promise<UrlValidationResult> {
+  const staticCheck = validateProviderUrl(rawUrl);
+  if (!staticCheck.valid) return staticCheck;
+
+  const parsed = new URL(rawUrl.trim().replace('{account_id}', 'account-id'));
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+
+  if (net.isIP(host)) {
+    if (isPrivateOrReservedIp(host)) {
+      return { valid: false, reason: 'Resolved IP address is in a blocked private/loopback range.' };
+    }
+    return { valid: true };
+  }
+
+  const lookupFn: DnsLookupFn =
+    opts?.lookup ?? ((hostname) => dns.lookup(hostname, { all: true, verbatim: true }));
+
+  try {
+    const records = await lookupFn(host);
+    if (!Array.isArray(records) || records.length === 0) {
+      return { valid: false, reason: `DNS lookup returned no addresses for '${host}'.` };
+    }
+    for (const rec of records) {
+      if (isPrivateOrReservedIp(rec.address)) {
+        return {
+          valid: false,
+          reason: `DNS resolution for '${host}' returned blocked private/loopback IP (${rec.address}).`,
+        };
+      }
+    }
+    return { valid: true };
+  } catch (err) {
+    return {
+      valid: false,
+      reason: `DNS lookup failed for '${host}': ${err instanceof Error ? err.message : 'unknown error'}`,
+    };
+  }
 }
 
 export {
@@ -184,13 +282,21 @@ export function compressMessages(
   return { messages: compressed, tokensSaved, originalChars, compressedChars };
 }
 
+export interface SemanticCacheTenantScope {
+  virtualKeyId?: string;
+  appId?: string;
+  attributedUser?: string;
+}
+
 /**
- * Builds a deterministic normalized cache key for OmniRoute-style semantic/deterministic caching.
+ * Builds a deterministic normalized cache key for OmniRoute-style semantic/deterministic caching,
+ * strictly isolated by tenant scope (`virtualKeyId`, `appId`, `attributedUser`) to prevent cross-tenant leaks.
  */
 export function buildSemanticCacheKey(
   alias: string,
   messages: GatewayChatMessage[],
   temperature: number | undefined,
+  tenant?: SemanticCacheTenantScope,
 ): string {
   const normalized = messages.map((m) => ({
     r: m.role.toLowerCase(),
@@ -199,6 +305,13 @@ export function buildSemanticCacheKey(
   const payload = JSON.stringify({
     a: alias.toLowerCase(),
     t: typeof temperature === 'number' ? Number(temperature.toFixed(2)) : 0,
+    ...(tenant
+      ? {
+          k: tenant.virtualKeyId ?? '',
+          app: tenant.appId ?? '',
+          u: tenant.attributedUser ?? '',
+        }
+      : {}),
     m: normalized,
   });
   return crypto.createHash('sha256').update(payload).digest('hex');
@@ -322,7 +435,21 @@ export function getCircuitRemainingSec(
 }
 
 /**
- * Updates provider health, rolling latency, and circuit breaker state after an attempt.
+ * Computes effective provider requests in the trailing 60-second window (decaying stale timestamps).
+ */
+export function getEffectiveRequestsLastMinute(provider: ProviderConfig, now: number): number {
+  const cutoff = now - 60_000;
+  if (Array.isArray(provider.recentRequestTimestamps)) {
+    return provider.recentRequestTimestamps.filter((ts) => ts > cutoff).length;
+  }
+  if (typeof provider.lastUsedAt === 'number' && provider.lastUsedAt <= cutoff) {
+    return 0;
+  }
+  return provider.requestsLastMinute || 0;
+}
+
+/**
+ * Updates provider health, rolling latency, decaying 60s request rate, and circuit breaker state after an attempt.
  */
 export function recordProviderOutcome(
   provider: ProviderConfig,
@@ -331,9 +458,16 @@ export function recordProviderOutcome(
   now: number,
 ): ProviderConfig {
   const next = { ...provider };
+  const cutoff = now - 60_000;
+  const freshTimestamps = (Array.isArray(next.recentRequestTimestamps)
+    ? next.recentRequestTimestamps
+    : []
+  ).filter((ts) => ts > cutoff);
+  freshTimestamps.push(now);
+  next.recentRequestTimestamps = freshTimestamps;
   next.lastUsedAt = now;
   next.totalRequests += 1;
-  next.requestsLastMinute = Math.min(next.rpmLimit * 2, next.requestsLastMinute + 1);
+  next.requestsLastMinute = freshTimestamps.length;
 
   if (outcome.success) {
     next.consecutiveFailures = 0;
@@ -829,6 +963,7 @@ export function checkKeyRateLimitAndBudget(
   }
 
   if (router.enableCostTracking && key.hardBudgetCap) {
+    syncVirtualKeyBudgetRollover(key, now);
     if (key.dailyCostUsd >= key.dailyBudgetUsd) {
       return {
         allowed: false,

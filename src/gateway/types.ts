@@ -63,6 +63,8 @@ export interface ProviderConfig {
   circuitState: CircuitState;
   circuitOpenedAt: number | null;
   requestsLastMinute: number;
+  /** Rolling 60-second request timestamps for accurate 60s decay of requestsLastMinute */
+  recentRequestTimestamps?: number[];
   totalRequests: number;
   totalErrors: number;
   totalTokens: number;
@@ -129,6 +131,9 @@ export interface RouterSettings {
   allowedCorsOrigins: string[];
   /** Privacy control: raw prompt/response bodies are NOT logged at rest by default */
   logRawPrompts?: boolean;
+  /** Optional webhook URL for push operational/security alert delivery */
+  alertWebhookUrl?: string;
+  alertWebhookFormat?: 'generic' | 'slack' | 'discord';
 }
 
 export interface RateWindowSample {
@@ -168,6 +173,10 @@ export interface VirtualKeyRecord {
   totalCostUsd: number;
   dailyCostUsd: number;
   monthlyCostUsd: number;
+  /** UTC day key (YYYY-MM-DD) for automatic daily spend rollover */
+  dailyCostDayKey?: string;
+  /** UTC month key (YYYY-MM) for automatic monthly spend rollover */
+  monthlyCostMonthKey?: string;
   estimatedSavedUsd: number;
   recentWindow: RateWindowSample[];
 }
@@ -240,6 +249,7 @@ export interface RequestLogEntry {
   cancelled?: boolean;
   residualBillingPossible?: boolean;
   hops: FallbackHopTrace[];
+  errorCode?: string;
   errorMessage?: string;
 }
 

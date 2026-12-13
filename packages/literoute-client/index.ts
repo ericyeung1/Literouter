@@ -231,6 +231,7 @@ export class LiterouteClient {
       throw new LiterouteError('Gateway returned empty response stream.', { status: 502, code: 'empty_stream' });
     }
 
+    const MAX_CLIENT_SSE_BUFFER_BYTES = 1024 * 1024;
     const reader = res.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
@@ -241,7 +242,16 @@ export class LiterouteClient {
         const { done, value } = await reader.read();
         if (done) break;
         if (value) {
-          buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+          buffer += decoder.decode(value, { stream: true });
+          if (buffer.length > MAX_CLIENT_SSE_BUFFER_BYTES) {
+            throw new LiterouteError('SSE stream buffer exceeded 1 MB safety limit.', {
+              status: 502,
+              code: 'upstream_stream_error',
+            });
+          }
+          if (buffer.includes('\r\n')) {
+            buffer = buffer.replace(/\r\n/g, '\n');
+          }
           let boundary = buffer.indexOf('\n\n');
           while (boundary !== -1) {
             const rawBlock = buffer.slice(0, boundary);
@@ -255,7 +265,7 @@ export class LiterouteClient {
               if (parsed.kind === 'error') {
                 throw new LiterouteError(parsed.message, {
                   status: parsed.status ?? 502,
-                  code: parsed.code ?? 'stream_error',
+                  code: parsed.code ?? 'upstream_stream_error',
                 });
               }
               yield parsed.chunk;
@@ -265,15 +275,18 @@ export class LiterouteClient {
         }
       }
 
-      buffer += decoder.decode().replace(/\r\n/g, '\n');
+      buffer += decoder.decode();
+      if (buffer.includes('\r\n')) {
+        buffer = buffer.replace(/\r\n/g, '\n');
+      }
       if (buffer.trim()) {
-        const parsed = this.parseSseBlock(buffer);
+        const parsed = this.parseSseBlock(buffer.replace(/\r/g, ''));
         if (parsed?.kind === 'done') {
           sawDone = true;
         } else if (parsed?.kind === 'error') {
           throw new LiterouteError(parsed.message, {
             status: parsed.status ?? 502,
-            code: parsed.code ?? 'stream_error',
+            code: parsed.code ?? 'upstream_stream_error',
           });
         } else if (parsed?.kind === 'chunk') {
           yield parsed.chunk;
@@ -283,7 +296,7 @@ export class LiterouteClient {
       if (!sawDone) {
         throw new LiterouteError('Stream ended unexpectedly before [DONE].', {
           status: 502,
-          code: 'stream_truncated',
+          code: 'upstream_stream_error',
         });
       }
     } finally {

@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  BarChart3,
   Container,
   GitBranch,
   KeyRound,
+  Lock,
+  LogOut,
   Menu,
   Moon,
   Server,
@@ -18,51 +21,117 @@ import type {
   VirtualKeyRecord,
 } from './gateway/types';
 import {
+  AdminAuthRequiredError,
   addProviderSecret,
+  clearAdminToken,
   clearGatewayCache,
   createCustomProvider,
   createModelGroup,
   createVirtualKey,
   deleteModelGroup,
   deleteVirtualKey,
+  fetchHealth,
   fetchOverview,
+  getAdminToken,
   removeProviderSecret,
+  revokeVirtualKey,
+  rotateVirtualKey,
   runDryRunTrace,
+  setAdminToken,
+  subscribeGatewayStream,
   updateModelGroup,
   updateProvider,
   updateRouterSettings,
   updateVirtualKey,
   type CreateKeyPayload,
   type CreateProviderPayload,
+  type GatewayDeltaPayload,
 } from './lib/api';
 import { OverviewView } from './components/OverviewView';
 import { ProvidersView } from './components/ProvidersView';
 import { RoutingView } from './components/RoutingView';
 import { VirtualKeysView } from './components/VirtualKeysView';
+import { ObservabilityView } from './components/ObservabilityView';
 import { DockerExportView } from './components/DockerExportView';
 
-type NavSection = 'overview' | 'providers' | 'routing' | 'keys' | 'docker';
+type NavSection = 'overview' | 'providers' | 'routing' | 'keys' | 'observability' | 'docker';
 
 const NAV_ITEMS: Array<{
   id: NavSection;
   label: string;
+  shortLabel: string;
   breadcrumb: string;
   icon: typeof Activity;
+  showInMobileBar: boolean;
 }> = [
-  { id: 'overview', label: 'Overview', breadcrumb: 'Overview', icon: Activity },
-  { id: 'providers', label: 'Providers', breadcrumb: 'Free Providers', icon: Server },
-  { id: 'routing', label: 'Routing & Fallbacks', breadcrumb: 'Routing & Fallbacks', icon: GitBranch },
-  { id: 'keys', label: 'Virtual Keys', breadcrumb: 'Virtual Keys & Limits', icon: KeyRound },
-  { id: 'docker', label: 'API Port & Docker', breadcrumb: 'External API Port & Docker', icon: Container },
+  {
+    id: 'overview',
+    label: 'Overview',
+    shortLabel: 'Overview',
+    breadcrumb: 'Overview',
+    icon: Activity,
+    showInMobileBar: true,
+  },
+  {
+    id: 'providers',
+    label: 'Providers',
+    shortLabel: 'Providers',
+    breadcrumb: 'Free Providers',
+    icon: Server,
+    showInMobileBar: true,
+  },
+  {
+    id: 'routing',
+    label: 'Routing & Fallbacks',
+    shortLabel: 'Routing',
+    breadcrumb: 'Routing & Fallbacks',
+    icon: GitBranch,
+    showInMobileBar: true,
+  },
+  {
+    id: 'keys',
+    label: 'Virtual Keys',
+    shortLabel: 'Keys',
+    breadcrumb: 'Virtual Keys & Quotas',
+    icon: KeyRound,
+    showInMobileBar: true,
+  },
+  {
+    id: 'observability',
+    label: 'Observability & Alerts',
+    shortLabel: 'Metrics',
+    breadcrumb: 'Observability & Alerts',
+    icon: BarChart3,
+    showInMobileBar: true,
+  },
+  {
+    id: 'docker',
+    label: 'API Port & Docker',
+    shortLabel: 'Docker',
+    breadcrumb: 'External API Port & Docker',
+    icon: Container,
+    showInMobileBar: false,
+  },
 ];
 
 export default function App() {
   const [activeNav, setActiveNav] = useState<NavSection>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
-    return localStorage.getItem('litegate-theme') === 'dark';
+    if (typeof window === 'undefined') return true;
+    const stored = localStorage.getItem('litegate-theme');
+    return stored ? stored === 'dark' : true;
   });
+
+  // Admin auth state (token lives in JS memory only via setAdminToken)
+  const [adminAuthRequired, setAdminAuthRequired] = useState(false);
+  const [authLocked, setAuthLocked] = useState(false);
+  const [authSessionVersion, setAuthSessionVersion] = useState(0);
+  const [tokenInput, setTokenInput] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [signingIn, setSigningIn] = useState(false);
+  const [inferenceDisabledOnAdminPort, setInferenceDisabledOnAdminPort] = useState(false);
+  const [contractVersion, setContractVersion] = useState<string>('1.0.0');
 
   const [overview, setOverview] = useState<GatewayOverviewResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -73,6 +142,15 @@ export default function App() {
 
   const showToast = useCallback((message: string, tone: 'ok' | 'error' = 'ok') => {
     setToast({ message, tone });
+  }, []);
+
+  const handleAuthLock = useCallback((message?: string) => {
+    clearAdminToken();
+    setAdminAuthRequired(true);
+    setAuthLocked(true);
+    setOverview(null);
+    setLoading(false);
+    setAuthError(message || null);
   }, []);
 
   useEffect(() => {
@@ -92,34 +170,145 @@ export default function App() {
     }
   }, [darkMode]);
 
+  const applyDelta = useCallback((delta: GatewayDeltaPayload) => {
+    setOverview((prev) => {
+      if (!prev) return prev;
+      let nextLogs = prev.state.logs;
+      if (delta.latestLog) {
+        const deduped = prev.state.logs.filter((l) => l.id !== delta.latestLog!.id);
+        nextLogs = [delta.latestLog, ...deduped].slice(0, 150);
+      }
+      return {
+        ...prev,
+        serverTime: delta.serverTime,
+        metrics: delta.metrics,
+        activeConnections: delta.activeConnections,
+        cacheEntryCount: delta.cacheEntryCount,
+        state: {
+          ...prev.state,
+          trafficHistory: delta.trafficHistory,
+          logs: nextLogs,
+        },
+      };
+    });
+  }, []);
+
   const refreshOverview = useCallback(async () => {
     try {
       const data = await fetchOverview();
       setOverview(data);
       setLoadError(null);
+      setAuthLocked(false);
     } catch (err: unknown) {
+      if (err instanceof AdminAuthRequiredError) {
+        handleAuthLock();
+        return;
+      }
       setLoadError(err instanceof Error ? err.message : 'Unable to reach gateway backend.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [handleAuthLock]);
 
   useEffect(() => {
-    refreshOverview();
-    const es = new EventSource('/api/gateway/stream');
-    es.onmessage = (event) => {
+    let active = true;
+    let unsubscribeStream: (() => void) | null = null;
+
+    async function bootstrap() {
       try {
-        const parsed = JSON.parse(event.data) as GatewayOverviewResponse;
-        setOverview(parsed);
-        setLoading(false);
+        const health = await fetchHealth();
+        if (!active) return;
+        setAdminAuthRequired(Boolean(health.adminAuthRequired));
+        setInferenceDisabledOnAdminPort(Boolean(health.inferenceDisabledOnAdminPort));
+        if (health.contractVersion) setContractVersion(health.contractVersion);
+
+        if (health.adminAuthRequired && !getAdminToken()) {
+          setAuthLocked(true);
+          setLoading(false);
+          return;
+        }
       } catch {
-        // ignore malformed heartbeat frames
+        // Proceed to overview attempt; surface error cleanly if backend is unreachable
       }
-    };
+
+      if (!active) return;
+      await refreshOverview();
+      if (!active) return;
+
+      unsubscribeStream = subscribeGatewayStream({
+        onSnapshot: (snap) => {
+          if (!active) return;
+          setOverview(snap);
+          setLoading(false);
+          setAuthLocked(false);
+        },
+        onDelta: (delta) => {
+          if (!active) return;
+          applyDelta(delta);
+        },
+        onAuthError: () => {
+          if (!active) return;
+          handleAuthLock('Admin session expired or token rejected. Sign in again.');
+        },
+      });
+    }
+
+    void bootstrap();
+
     return () => {
-      es.close();
+      active = false;
+      unsubscribeStream?.();
     };
-  }, [refreshOverview]);
+  }, [authSessionVersion, refreshOverview, applyDelta, handleAuthLock]);
+
+  async function handleAdminSignIn(e: React.FormEvent) {
+    e.preventDefault();
+    setAuthError(null);
+    const trimmed = tokenInput.trim();
+    if (!trimmed) {
+      setAuthError('Enter your GATEWAY_ADMIN_TOKEN to unlock the admin console.');
+      return;
+    }
+    setSigningIn(true);
+    setAdminToken(trimmed);
+    try {
+      const data = await fetchOverview();
+      setOverview(data);
+      setAuthLocked(false);
+      setLoadError(null);
+      setTokenInput('');
+      setAuthSessionVersion((v) => v + 1);
+      showToast('Signed in to Literouter Admin (in-memory session).');
+    } catch (err: unknown) {
+      clearAdminToken();
+      setAuthError(
+        err instanceof Error ? err.message : 'Invalid admin bearer token. Please try again.',
+      );
+    } finally {
+      setSigningIn(false);
+    }
+  }
+
+  function handleAdminSignOut() {
+    clearAdminToken();
+    setOverview(null);
+    setAuthLocked(true);
+    setAuthError(null);
+    setMobileMenuOpen(false);
+    showToast('Signed out. Admin token cleared from memory.');
+  }
+
+  async function runAdminMutation<T>(fn: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await fn();
+    } catch (err: unknown) {
+      if (err instanceof AdminAuthRequiredError) {
+        handleAuthLock('Admin session requires re-authentication.');
+        return undefined;
+      }
+      throw err;
+    }
+  }
 
   async function handlePatchProvider(
     providerId: string,
@@ -127,7 +316,8 @@ export default function App() {
   ) {
     setBusyProviderId(providerId);
     try {
-      const updated = await updateProvider(providerId, patch);
+      const updated = await runAdminMutation(() => updateProvider(providerId, patch));
+      if (!updated) return;
       setOverview(updated);
       if (typeof patch.simulatedOutage === 'boolean') {
         showToast(
@@ -148,20 +338,23 @@ export default function App() {
   }
 
   async function handleCreateProvider(payload: CreateProviderPayload) {
-    const updated = await createCustomProvider(payload);
+    const updated = await runAdminMutation(() => createCustomProvider(payload));
+    if (!updated) return;
     setOverview(updated);
     showToast(`Provider "${payload.name}" registered.`);
   }
 
   async function handleAddSecret(providerId: string, label: string, secret: string) {
-    const result = await addProviderSecret(providerId, { label, secret });
+    const result = await runAdminMutation(() => addProviderSecret(providerId, { label, secret }));
+    if (!result) return;
     setOverview(result.overview);
     showToast('Secret encrypted with AES-256-GCM and saved to server vault.');
   }
 
   async function handleRemoveSecret(providerId: string, secretId: string) {
     try {
-      const updated = await removeProviderSecret(providerId, secretId);
+      const updated = await runAdminMutation(() => removeProviderSecret(providerId, secretId));
+      if (!updated) return;
       setOverview(updated);
       showToast('Secret removed from server vault.');
     } catch (err: unknown) {
@@ -171,7 +364,8 @@ export default function App() {
 
   async function handleClearCache() {
     try {
-      const updated = await clearGatewayCache();
+      const updated = await runAdminMutation(() => clearGatewayCache());
+      if (!updated) return;
       setOverview(updated);
       showToast('Semantic response & idempotency cache cleared.');
     } catch (err: unknown) {
@@ -181,9 +375,10 @@ export default function App() {
 
   async function handleSaveRouter(patch: Partial<RouterSettings>) {
     try {
-      const updated = await updateRouterSettings(patch);
+      const updated = await runAdminMutation(() => updateRouterSettings(patch));
+      if (!updated) return;
       setOverview(updated);
-      showToast('Router and circuit breaker settings saved.');
+      showToast('Router settings saved.');
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Failed to save router settings.', 'error');
     }
@@ -191,7 +386,8 @@ export default function App() {
 
   async function handleUpdateModelGroup(groupId: string, payload: Partial<ModelAliasGroup>) {
     try {
-      const updated = await updateModelGroup(groupId, payload);
+      const updated = await runAdminMutation(() => updateModelGroup(groupId, payload));
+      if (!updated) return;
       setOverview(updated);
       showToast('Fallback chain updated.');
     } catch (err: unknown) {
@@ -200,14 +396,16 @@ export default function App() {
   }
 
   async function handleCreateModelGroup(payload: Omit<ModelAliasGroup, 'id'>) {
-    const updated = await createModelGroup(payload);
+    const updated = await runAdminMutation(() => createModelGroup(payload));
+    if (!updated) return;
     setOverview(updated);
     showToast(`Model alias "${payload.alias}" created.`);
   }
 
   async function handleDeleteModelGroup(groupId: string) {
     try {
-      const updated = await deleteModelGroup(groupId);
+      const updated = await runAdminMutation(() => deleteModelGroup(groupId));
+      if (!updated) return;
       setOverview(updated);
       showToast('Model alias removed.');
     } catch (err: unknown) {
@@ -216,10 +414,30 @@ export default function App() {
   }
 
   async function handleCreateKey(payload: CreateKeyPayload): Promise<string> {
-    const result = await createVirtualKey(payload);
+    const result = await runAdminMutation(() => createVirtualKey(payload));
+    if (!result) throw new Error('Authentication required.');
     setOverview(result.overview);
     showToast(`Virtual key "${payload.name}" minted.`);
     return result.createdToken;
+  }
+
+  async function handleRotateKey(keyId: string, overlapSec: number): Promise<string> {
+    const result = await runAdminMutation(() => rotateVirtualKey(keyId, overlapSec));
+    if (!result) throw new Error('Authentication required.');
+    setOverview(result.overview);
+    showToast(`Key rotated cleanly (${overlapSec}s overlap window).`);
+    return result.createdToken;
+  }
+
+  async function handleRevokeKey(keyId: string) {
+    try {
+      const result = await runAdminMutation(() => revokeVirtualKey(keyId));
+      if (!result) return;
+      setOverview(result.overview);
+      showToast('Virtual key revoked immediately.');
+    } catch (err: unknown) {
+      showToast(err instanceof Error ? err.message : 'Unable to revoke key.', 'error');
+    }
   }
 
   async function handlePatchKey(
@@ -227,7 +445,8 @@ export default function App() {
     patch: Partial<VirtualKeyRecord> & { resetUsage?: boolean },
   ) {
     try {
-      const updated = await updateVirtualKey(keyId, patch);
+      const updated = await runAdminMutation(() => updateVirtualKey(keyId, patch));
+      if (!updated) return;
       setOverview(updated);
       showToast(patch.resetUsage ? 'Key rate window reset.' : 'Virtual key updated.');
     } catch (err: unknown) {
@@ -237,7 +456,8 @@ export default function App() {
 
   async function handleDeleteKey(keyId: string) {
     try {
-      const updated = await deleteVirtualKey(keyId);
+      const updated = await runAdminMutation(() => deleteVirtualKey(keyId));
+      if (!updated) return;
       setOverview(updated);
       showToast('Virtual key deleted.');
     } catch (err: unknown) {
@@ -249,13 +469,16 @@ export default function App() {
     if (!overview) return;
     setIsDryRunning(true);
     try {
-      const alias = overview.state.modelGroups[0]?.alias ?? 'open-70b-fast';
+      const alias = overview.state.modelGroups[0]?.alias ?? 'terminal-assistant';
       const keyId = overview.state.virtualKeys[0]?.id ?? 'vk-local-dev';
-      const result = await runDryRunTrace({
-        virtualKeyId: keyId,
-        modelAlias: alias,
-        prompt: 'Automated health and failover verification probe',
-      });
+      const result = await runAdminMutation(() =>
+        runDryRunTrace({
+          virtualKeyId: keyId,
+          modelAlias: alias,
+          prompt: 'Automated health and failover verification probe',
+        }),
+      );
+      if (!result) return;
       if (result.overview) {
         setOverview(result.overview);
       } else {
@@ -268,7 +491,9 @@ export default function App() {
           `Failover succeeded: routed to ${result.log.routedProviderName} after ${result.log.fallbackCount} hop${result.log.fallbackCount > 1 ? 's' : ''}.`,
         );
       } else {
-        showToast(`Probe routed cleanly to ${result.log.routedProviderName} (${result.log.latencyMs}ms).`);
+        showToast(
+          `Probe routed cleanly to ${result.log.routedProviderName} (${result.log.latencyMs}ms).`,
+        );
       }
     } catch (err: unknown) {
       showToast(err instanceof Error ? err.message : 'Probe failed.', 'error');
@@ -277,19 +502,89 @@ export default function App() {
     }
   }
 
+  // Admin Sign-In Gate (in-memory Bearer token only)
+  if (authLocked) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-[var(--eco-bg)] px-4 py-8 text-[var(--eco-text)]">
+        <form
+          onSubmit={handleAdminSignIn}
+          data-testid="admin-signin-form"
+          className="eco-card w-full max-w-md p-6"
+        >
+          <div className="flex items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--eco-radius)] bg-[var(--eco-accent)]/15 text-[var(--eco-accent)]">
+              <Lock className="h-5 w-5" />
+            </div>
+            <div>
+              <h1 className="text-base font-semibold text-[var(--eco-text)]">
+                Literouter Admin Sign-In
+              </h1>
+              <p className="text-xs text-[var(--eco-muted)]">
+                Contract v{contractVersion} · Loopback / VPN Control Plane
+              </p>
+            </div>
+          </div>
+
+          <p className="mt-4 text-xs leading-relaxed text-[var(--eco-muted)]">
+            Enter your <code className="font-mono text-[var(--eco-text)]">GATEWAY_ADMIN_TOKEN</code>{' '}
+            to access admin endpoints and live telemetry. The token is kept strictly in memory and
+            is never written to <code className="font-mono">localStorage</code> or{' '}
+            <code className="font-mono">sessionStorage</code>.
+          </p>
+
+          {authError && (
+            <div
+              role="alert"
+              className="mt-4 rounded-[var(--eco-radius)] border border-[#ef5350]/50 bg-[#ef5350]/10 px-3.5 py-2.5 text-xs font-medium text-[#ef5350]"
+            >
+              {authError}
+            </div>
+          )}
+
+          <div className="mt-4">
+            <label
+              htmlFor="admin-bearer-token"
+              className="block text-xs font-medium text-[var(--eco-text)]"
+            >
+              Admin Bearer Token
+            </label>
+            <input
+              id="admin-bearer-token"
+              type="password"
+              autoComplete="off"
+              value={tokenInput}
+              onChange={(e) => setTokenInput(e.target.value)}
+              placeholder="Paste GATEWAY_ADMIN_TOKEN…"
+              className="mt-1.5 h-11 w-full rounded-[var(--eco-radius)] border border-[var(--eco-border)] bg-[var(--eco-bg)] px-3 font-mono text-sm text-[var(--eco-text)] focus:border-[var(--eco-accent)] focus:outline-none"
+            />
+          </div>
+
+          <button
+            type="submit"
+            disabled={signingIn}
+            className="mt-5 h-11 w-full rounded-[var(--eco-radius)] bg-[var(--eco-accent)] px-4 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-50"
+          >
+            {signingIn ? 'Verifying Token…' : 'Sign In to Admin Console'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   const currentNavMeta = NAV_ITEMS.find((n) => n.id === activeNav) ?? NAV_ITEMS[0];
+  const mobileBarItems = NAV_ITEMS.filter((item) => item.showInMobileBar);
 
   const sidebarContent = (
-    <div className="flex h-full flex-col justify-between bg-white dark:bg-slate-900">
+    <div className="flex h-full flex-col justify-between bg-[var(--eco-surface)] text-[var(--eco-text)]">
       <div>
-        <div className="flex h-14 items-center justify-between border-b border-slate-200 px-5 dark:border-slate-800">
+        <div className="flex h-14 items-center justify-between border-b border-[var(--eco-border)] px-5">
           <button
             type="button"
             onClick={() => {
               setActiveNav('overview');
               setMobileMenuOpen(false);
             }}
-            className="flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+            className="flex items-center gap-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--eco-accent)]"
           >
             <svg
               width="22"
@@ -297,15 +592,15 @@ export default function App() {
               viewBox="0 0 24 24"
               fill="none"
               aria-hidden="true"
-              className="shrink-0 text-blue-600 dark:text-blue-500"
+              className="shrink-0 text-[var(--eco-accent)]"
             >
               <rect x="3" y="4" width="7" height="7" rx="1.5" stroke="currentColor" strokeWidth="2" />
               <rect x="14" y="4" width="7" height="7" rx="1.5" stroke="currentColor" strokeWidth="2" />
               <rect x="8.5" y="13" width="7" height="7" rx="1.5" fill="currentColor" />
               <path d="M6.5 11V16.5H8.5M17.5 11V16.5H15.5" stroke="currentColor" strokeWidth="1.75" />
             </svg>
-            <span className="font-display text-base font-bold tracking-tight text-slate-900 whitespace-nowrap dark:text-white">
-              LiteGate
+            <span className="font-display text-base font-bold tracking-tight text-[var(--eco-text)] whitespace-nowrap">
+              Literouter
             </span>
           </button>
 
@@ -313,7 +608,7 @@ export default function App() {
             type="button"
             onClick={() => setMobileMenuOpen(false)}
             aria-label="Close navigation menu"
-            className="flex h-9 w-9 items-center justify-center rounded-md text-slate-500 hover:bg-slate-100 lg:hidden dark:text-slate-400 dark:hover:bg-slate-800"
+            className="flex h-11 w-11 items-center justify-center rounded-md text-[var(--eco-muted)] hover:bg-[var(--eco-bg)] lg:hidden"
           >
             <X className="h-5 w-5" />
           </button>
@@ -332,15 +627,15 @@ export default function App() {
                   setMobileMenuOpen(false);
                 }}
                 aria-current={active ? 'page' : undefined}
-                className={`flex h-10 w-full items-center gap-3 rounded-md px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 whitespace-nowrap ${
+                className={`flex min-h-[44px] w-full items-center gap-3 rounded-[var(--eco-radius)] px-3 text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--eco-accent)] whitespace-nowrap lg:min-h-[40px] ${
                   active
-                    ? 'bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-white'
-                    : 'text-slate-600 hover:bg-slate-50 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800/60 dark:hover:text-slate-100'
+                    ? 'bg-[var(--eco-accent)]/15 text-[var(--eco-text)]'
+                    : 'text-[var(--eco-muted)] hover:bg-[var(--eco-bg)]/60 hover:text-[var(--eco-text)]'
                 }`}
               >
                 <Icon
                   className={`h-4 w-4 shrink-0 ${
-                    active ? 'text-blue-600 dark:text-blue-400' : 'text-slate-400'
+                    active ? 'text-[var(--eco-accent)]' : 'text-[var(--eco-muted)]'
                   }`}
                 />
                 <span>{item.label}</span>
@@ -350,37 +645,47 @@ export default function App() {
         </nav>
       </div>
 
-      <div className="border-t border-slate-200 p-3 dark:border-slate-800">
-        <div className="mb-2 px-3 text-xs text-slate-500 dark:text-slate-400">
+      <div className="space-y-1 border-t border-[var(--eco-border)] p-3">
+        <div className="mb-1.5 px-3 text-xs text-[var(--eco-muted)]">
           {overview?.proxyListener?.listening ? (
             <>
-              External API ·{' '}
-              <span className="font-mono font-medium text-emerald-600 dark:text-emerald-400">
+              Inference API ·{' '}
+              <span className="font-mono font-medium text-[var(--eco-up)]">
                 :{overview.proxyListener.port}/v1
               </span>
             </>
           ) : (
             <>
-              OpenAI + Anthropic · <span className="font-mono">/v1</span>
+              Contract <span className="font-mono">v{contractVersion}</span>
             </>
           )}
         </div>
         <button
           type="button"
           onClick={() => setDarkMode((d) => !d)}
-          className="flex h-10 w-full items-center gap-2.5 rounded-md px-3 text-xs font-medium text-slate-600 transition-colors hover:bg-slate-50 hover:text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 dark:text-slate-300 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+          className="flex min-h-[44px] w-full items-center gap-2.5 rounded-[var(--eco-radius)] px-3 text-xs font-medium text-[var(--eco-muted)] transition-colors hover:bg-[var(--eco-bg)] hover:text-[var(--eco-text)] lg:min-h-[40px]"
         >
           {darkMode ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
           <span>{darkMode ? 'Switch to Light Mode' : 'Switch to Dark Mode'}</span>
         </button>
+        {adminAuthRequired && (
+          <button
+            type="button"
+            onClick={handleAdminSignOut}
+            className="flex min-h-[44px] w-full items-center gap-2.5 rounded-[var(--eco-radius)] px-3 text-xs font-medium text-[#ef5350] transition-colors hover:bg-[#ef5350]/10 lg:min-h-[40px]"
+          >
+            <LogOut className="h-4 w-4" />
+            <span>Sign Out</span>
+          </button>
+        )}
       </div>
     </div>
   );
 
   return (
-    <div className="flex min-h-screen bg-[#F8FAFC] text-[#0F172A] dark:bg-[#0B1120] dark:text-[#F1F5F9]">
+    <div className="flex min-h-screen bg-[var(--eco-bg)] text-[var(--eco-text)]">
       {/* Desktop Sidebar */}
-      <aside className="hidden w-60 shrink-0 border-r border-slate-200 lg:block dark:border-slate-800">
+      <aside className="hidden w-60 shrink-0 border-r border-[var(--eco-border)] lg:block">
         <div className="sticky top-0 h-screen">{sidebarContent}</div>
       </aside>
 
@@ -388,11 +693,11 @@ export default function App() {
       {mobileMenuOpen && (
         <div className="fixed inset-0 z-50 flex lg:hidden">
           <div
-            className="fixed inset-0 bg-slate-950/50"
+            className="fixed inset-0 bg-black/60"
             onClick={() => setMobileMenuOpen(false)}
             aria-hidden="true"
           />
-          <aside className="relative z-10 w-64 max-w-[80vw] border-r border-slate-200 dark:border-slate-800">
+          <aside className="relative z-10 w-64 max-w-[82vw] border-r border-[var(--eco-border)]">
             {sidebarContent}
           </aside>
         </div>
@@ -401,31 +706,31 @@ export default function App() {
       {/* Main Content Shell */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Clean Single-Row Top Header */}
-        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-4 border-b border-slate-200 bg-white/95 px-4 backdrop-blur-xs sm:px-6 dark:border-slate-800 dark:bg-slate-900/95">
-          <div className="flex min-w-0 items-center gap-3">
+        <header className="sticky top-0 z-30 flex h-14 items-center justify-between gap-3 border-b border-[var(--eco-border)] bg-[var(--eco-surface)]/95 px-4 backdrop-blur-xs sm:px-6">
+          <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="flex h-10 w-10 items-center justify-center rounded-md text-slate-600 hover:bg-slate-100 lg:hidden dark:text-slate-300 dark:hover:bg-slate-800"
+              className="flex h-11 w-11 items-center justify-center rounded-md text-[var(--eco-muted)] hover:bg-[var(--eco-bg)] lg:hidden"
             >
               <Menu className="h-5 w-5" />
             </button>
 
             <div className="flex min-w-0 items-center gap-2 text-sm">
-              <span className="hidden text-slate-400 sm:inline">LiteGate</span>
-              <span className="hidden text-slate-300 sm:inline dark:text-slate-600">/</span>
-              <h1 className="truncate font-display text-sm font-semibold text-slate-900 dark:text-slate-50">
+              <span className="hidden text-[var(--eco-muted)] sm:inline">Literouter</span>
+              <span className="hidden text-[var(--eco-border)] sm:inline">/</span>
+              <h1 className="truncate font-display text-sm font-semibold text-[var(--eco-text)]">
                 {currentNavMeta.breadcrumb}
               </h1>
             </div>
           </div>
 
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setActiveNav('routing')}
-              className="h-9 rounded-md bg-blue-600 px-4 text-xs font-medium text-white transition-colors hover:bg-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 whitespace-nowrap shrink-0"
+              className="h-10 rounded-[var(--eco-radius)] bg-[var(--eco-accent)] px-3.5 text-xs font-medium text-white transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--eco-accent)] whitespace-nowrap shrink-0 sm:h-9 sm:px-4"
             >
               Test Route
             </button>
@@ -434,13 +739,13 @@ export default function App() {
 
         {/* Feedback Toast */}
         {toast && (
-          <div className="fixed right-5 bottom-5 z-50 max-w-md">
+          <div className="fixed right-4 bottom-20 z-50 max-w-md lg:bottom-5">
             <div
               role="status"
-              className={`rounded-md border px-4 py-2.5 text-xs font-medium shadow-lg ${
+              className={`rounded-[var(--eco-radius)] border px-4 py-2.5 text-xs font-medium shadow-lg ${
                 toast.tone === 'error'
-                  ? 'border-red-300 bg-red-50 text-red-800 dark:border-red-800 dark:bg-red-950 dark:text-red-200'
-                  : 'border-slate-200 bg-slate-900 text-white dark:border-slate-700 dark:bg-slate-100 dark:text-slate-900'
+                  ? 'border-[#ef5350]/60 bg-[#1a0d0f] text-[#ef5350]'
+                  : 'border-[var(--eco-border)] bg-[var(--eco-surface)] text-[var(--eco-text)]'
               }`}
             >
               {toast.message}
@@ -448,33 +753,27 @@ export default function App() {
           </div>
         )}
 
-        {/* Viewport Body */}
-        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
+        {/* Viewport Body (padded for mobile bottom navigation bar) */}
+        <main className="mx-auto w-full max-w-[1280px] flex-1 px-4 pt-5 pb-24 sm:px-6 lg:px-8 lg:py-6">
           {loading && !overview ? (
             <div className="space-y-4">
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
                 {[1, 2, 3, 4].map((i) => (
-                  <div
-                    key={i}
-                    className="h-24 animate-pulse rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900"
-                  />
+                  <div key={i} className="eco-card h-24 animate-pulse" />
                 ))}
               </div>
-              <div className="h-64 animate-pulse rounded-lg border border-slate-200 bg-white dark:border-slate-800 dark:bg-slate-900" />
+              <div className="eco-card h-64 animate-pulse" />
             </div>
           ) : loadError && !overview ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-red-200 bg-white p-6 dark:border-red-900/60 dark:bg-slate-900"
-            >
-              <h2 className="text-base font-semibold text-red-700 dark:text-red-400">
+            <div role="alert" className="eco-card border-[#ef5350]/50 p-6">
+              <h2 className="text-base font-semibold text-[#ef5350]">
                 Unable to load gateway telemetry
               </h2>
-              <p className="mt-1 text-sm text-slate-600 dark:text-slate-400">{loadError}</p>
+              <p className="mt-1 text-sm text-[var(--eco-muted)]">{loadError}</p>
               <button
                 type="button"
-                onClick={refreshOverview}
-                className="mt-4 h-9 rounded-md bg-blue-600 px-4 text-xs font-medium text-white hover:bg-blue-700"
+                onClick={() => void refreshOverview()}
+                className="mt-4 h-10 rounded-[var(--eco-radius)] bg-[var(--eco-accent)] px-4 text-xs font-medium text-white hover:opacity-90"
               >
                 Retry Connection
               </button>
@@ -516,6 +815,7 @@ export default function App() {
                   modelGroups={overview.state.modelGroups}
                   virtualKeys={overview.state.virtualKeys}
                   cacheEntryCount={overview.cacheEntryCount}
+                  inferenceDisabledOnAdminPort={inferenceDisabledOnAdminPort}
                   onSaveRouter={handleSaveRouter}
                   onClearCache={handleClearCache}
                   onUpdateModelGroup={handleUpdateModelGroup}
@@ -530,21 +830,57 @@ export default function App() {
                   virtualKeys={overview.state.virtualKeys}
                   providers={overview.state.providers}
                   modelGroups={overview.state.modelGroups}
+                  logs={overview.state.logs}
                   onCreateKey={handleCreateKey}
+                  onRotateKey={handleRotateKey}
+                  onRevokeKey={handleRevokeKey}
                   onPatchKey={handlePatchKey}
                   onDeleteKey={handleDeleteKey}
                 />
               )}
 
-              {activeNav === 'docker' && (
-                <DockerExportView
-                  overview={overview}
+              {activeNav === 'observability' && (
+                <ObservabilityView
+                  router={overview.state.router}
                   onSaveRouter={handleSaveRouter}
+                  onAuthError={() => handleAuthLock('Admin authentication required.')}
+                  onNotify={showToast}
+                  onRefreshOverview={refreshOverview}
                 />
+              )}
+
+              {activeNav === 'docker' && (
+                <DockerExportView overview={overview} onSaveRouter={handleSaveRouter} />
               )}
             </>
           ) : null}
         </main>
+
+        {/* Mobile Bottom Navigation Bar (56px + safe-area-inset-bottom) */}
+        <nav
+          aria-label="Mobile bottom navigation"
+          data-testid="mobile-bottom-nav"
+          className="mobile-nav-safe fixed inset-x-0 bottom-0 z-30 grid grid-cols-5 border-t border-[var(--eco-border)] bg-[var(--eco-surface)]/95 backdrop-blur-xs lg:hidden"
+        >
+          {mobileBarItems.map((item) => {
+            const Icon = item.icon;
+            const active = activeNav === item.id;
+            return (
+              <button
+                key={`mob-nav-${item.id}`}
+                type="button"
+                onClick={() => setActiveNav(item.id)}
+                aria-current={active ? 'page' : undefined}
+                className={`flex min-h-[56px] flex-col items-center justify-center gap-1 px-1 text-[11px] font-medium transition-colors ${
+                  active ? 'text-[var(--eco-accent)]' : 'text-[var(--eco-muted)]'
+                }`}
+              >
+                <Icon className="h-4 w-4 shrink-0" />
+                <span className="truncate">{item.shortLabel}</span>
+              </button>
+            );
+          })}
+        </nav>
       </div>
     </div>
   );
