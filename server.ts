@@ -17,7 +17,7 @@ function envInt(val: string | undefined, defaultValue: number): number {
 async function main() {
   const injectedSecrets = loadInjectedSecrets(process.env, process.env.GATEWAY_SECRETS_FILE);
   const adminToken = injectedSecrets.GATEWAY_ADMIN_TOKEN || process.env.GATEWAY_ADMIN_TOKEN || '';
-  const port = envInt(process.env.PORT, 3000);
+  const port = envInt(process.env.PORT, 18430);
   const proxyPort =
     process.env.PROXY_PORT !== undefined && process.env.PROXY_PORT !== ''
       ? envInt(process.env.PROXY_PORT, 18440)

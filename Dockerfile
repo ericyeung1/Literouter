@@ -3,7 +3,7 @@ FROM node:22.14.0-alpine3.21 AS builder
 
 WORKDIR /app
 COPY package*.json ./
-RUN npm ci
+RUN npm install --no-audit --no-fund
 COPY . .
 RUN npm run build
 
@@ -25,7 +25,7 @@ ENV SHUTDOWN_DRAIN_MS=10000
 ENV GATEWAY_DATA_DIR=/data
 
 COPY --from=builder /app/package*.json ./
-RUN npm ci --omit=dev && npm install -g tsx@4.21.0
+RUN npm install --omit=dev --no-audit --no-fund && npm install -g tsx@4.21.0
 
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/server.ts ./server.ts
